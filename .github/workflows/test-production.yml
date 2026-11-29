@@ -8,6 +8,7 @@ on:
       - beta
       - io
       - host
+      - nijimiss
   pull_request:
   workflow_dispatch:
 
@@ -17,6 +18,7 @@ permissions:
 
 env:
   NODE_ENV: production
+  SCAN_DEPENDENCIES: ${{ secrets.SNYK_TOKEN != '' }}
 
 jobs:
   production:
@@ -42,6 +44,7 @@ jobs:
     - name: Build
       run: pnpm build
     - name: Run Snyk to check for vulnerabilities
+      if: env.SCAN_DEPENDENCIES == 'true'
       uses: snyk/actions/node@master
       continue-on-error: true
       env:
@@ -49,6 +52,7 @@ jobs:
       with:
         args: --all-projects --severity-threshold=medium --sarif-file-output=snyk.sarif
     - name: Upload result to GitHub Code Scanning
+      if: env.SCAN_DEPENDENCIES == 'true' && hashFiles('snyk.sarif') != ''
       uses: github/codeql-action/upload-sarif@v4
       continue-on-error: true
       with:

@@ -8,6 +8,7 @@ on:
       - beta
       - io
       - host
+      - nijimiss
     paths:
       - packages/backend/**
       # for permissions
@@ -29,6 +30,9 @@ on:
 
 permissions:
   contents: read
+
+env:
+  UPLOAD_COVERAGE: ${{ secrets.CODECOV_TOKEN != '' || github.repository == 'MisskeyIO/misskey' || github.repository == 'misskey-dev/misskey' }}
 
 jobs:
   unit:
@@ -92,7 +96,7 @@ jobs:
     - name: Test
       run: pnpm --filter backend ${{ matrix.coverage && 'test-and-coverage' || 'test' }}
     - name: Upload to Codecov
-      if: ${{ matrix.coverage }}
+      if: matrix.coverage && env.UPLOAD_COVERAGE == 'true'
       uses: codecov/codecov-action@v7
       with:
         token: ${{ secrets.CODECOV_TOKEN }}
@@ -149,7 +153,7 @@ jobs:
       - name: Test
         run: pnpm --filter backend ${{ matrix.coverage && 'test-and-coverage:e2e' || 'test:e2e' }}
       - name: Upload to Codecov
-        if: ${{ matrix.coverage }}
+        if: matrix.coverage && env.UPLOAD_COVERAGE == 'true'
         uses: codecov/codecov-action@v7
         with:
           token: ${{ secrets.CODECOV_TOKEN }}

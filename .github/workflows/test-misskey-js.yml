@@ -11,6 +11,7 @@ on:
       - beta
       - io
       - host
+      - nijimiss
     paths:
       - packages/misskey-js/**
       - pnpm-lock.yaml
@@ -23,6 +24,9 @@ on:
 
 permissions:
   contents: read
+
+env:
+  UPLOAD_COVERAGE: ${{ secrets.CODECOV_TOKEN != '' || github.repository == 'MisskeyIO/misskey' || github.repository == 'misskey-dev/misskey' }}
 
 jobs:
   test:
@@ -58,6 +62,7 @@ jobs:
           CI: true
 
       - name: Upload Coverage
+        if: env.UPLOAD_COVERAGE == 'true'
         uses: codecov/codecov-action@v7
         with:
           token: ${{ secrets.CODECOV_TOKEN }}

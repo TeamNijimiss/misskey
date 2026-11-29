@@ -18,8 +18,10 @@ permissions:
 
 jobs:
   docker:
+    env:
+      SCAN_IMAGE: ${{ secrets.SNYK_TOKEN != '' }}
     runs-on: ubuntu-latest
-    if: github.repository == 'MisskeyIO/misskey' || github.repository == 'TeamNijimiss/misskey' || github.event_name == 'pull_request'
+    if: github.repository == 'MisskeyIO/misskey' || github.repository == 'TeamNijimiss/misskey' || github.event_name == 'pull_request' || github.ref_name == 'nijimiss'
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
@@ -37,44 +39,31 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Prepare image metadata
+      - name: Select build cache
         shell: bash
         env:
-          REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.base_ref || github.ref_name }}
+          REPOSITORY: ${{ github.repository }}
         run: |
           set -euo pipefail
-
-          ref_type="${REF_TYPE}"
-          ref_name="${REF_NAME//\//-}"
-
-          branch_name="main"
-          case "${ref_type}" in
-            branch)
-              branch_name="${ref_name}"
-              ;;
-            tag)
-              if [[ "${ref_name}" =~ -([a-zA-Z0-9]+)\..* ]]; then
-                branch_name="${BASH_REMATCH[1]}"
-              fi
-              ;;
-          esac
-
-          echo "BRANCH_NAME=${branch_name}" >> "${GITHUB_ENV}"
+          if [[ "$REF_NAME" == nijimiss || "$REPOSITORY" == TeamNijimiss/misskey ]]; then
+            echo "BUILD_CACHE=ghcr.io/teamnijimiss/misskey:buildcache-nijimiss" >> "$GITHUB_ENV"
+          else
+            echo "BUILD_CACHE=ghcr.io/misskeyio/misskey:buildcache-${REF_NAME//\//-}" >> "$GITHUB_ENV"
+          fi
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
       - name: Build an image from Dockerfile
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         id: build-scan
         with:
           context: .
           push: false
+          load: ${{ env.SCAN_IMAGE == 'true' }}
           provenance: false
-          cache-from: type=registry,ref=ghcr.io/misskeyio/misskey:buildcache-${{ env.BRANCH_NAME }}
-      - name: Remove docker build cache
-        shell: bash
-        run: |
-          set -euo pipefail
-          docker builder prune -f
+          cache-from: type=registry,ref=${{ env.BUILD_CACHE }}
       - name: Run Snyk to check Docker image for vulnerabilities
+        if: env.SCAN_IMAGE == 'true'
         uses: snyk/actions/docker@master
         continue-on-error: true
         env:
@@ -83,6 +72,7 @@ jobs:
           image: ${{ steps.build-scan.outputs.imageid }}
           args: --severity-threshold=medium --sarif-file-output=snyk.sarif
       - name: Upload result to GitHub Code Scanning
+        if: env.SCAN_IMAGE == 'true' && hashFiles('snyk.sarif') != ''
         uses: github/codeql-action/upload-sarif@v4
         continue-on-error: true
         with:

@@ -9,7 +9,7 @@ on:
 jobs:
   compare-memory:
     runs-on: ubuntu-latest
-    if: ${{ github.event.workflow_run.conclusion == 'success' }}
+    if: github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.conclusion == 'success'
     permissions:
       actions: read
       contents: read
@@ -40,9 +40,22 @@ jobs:
           run-id: ${{ github.event.workflow_run.id }}
       - name: Check artifacts
         run: ls -lh artifacts/
-      - name: Load PR Number
+      - name: Resolve current pull request
         id: load-pr-num
-        run: echo "pr-number=$(cat artifacts/pr_number)" >> "$GITHUB_OUTPUT"
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const run = context.payload.workflow_run;
+            const text = (await require('node:fs/promises').readFile('artifacts/pr_number', 'utf8')).trim();
+            const number = Number(text);
+            if (!/^[1-9]\d*$/.test(text) || !Number.isSafeInteger(number)) {
+              throw new Error('Invalid pull request number in diagnostics artifact.');
+            }
+            const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number: number });
+            if (pr.state === 'open' && pr.head.repo?.id === run.head_repository?.id &&
+                pr.head.ref === run.head_branch && pr.head.sha === run.head_sha) {
+              core.setOutput('pr-number', String(number));
+            }
       - name: Find heap snapshot artifacts
         id: find-heap-snapshot-artifacts
         uses: actions/github-script@v9
@@ -76,6 +89,7 @@ jobs:
           "$GITHUB_WORKSPACE/artifacts/memory-head.json"
           "$GITHUB_WORKSPACE/output.md"
       - uses: thollander/actions-comment-pull-request@v3
+        if: steps.load-pr-num.outputs.pr-number
         with:
           pr-number: ${{ steps.load-pr-num.outputs.pr-number }}
           comment-tag: show_memory_diff

@@ -17,7 +17,8 @@ jobs:
         uses: actions/github-script@v9
         with:
           script: |
-            const body = `To dev team (@misskey-dev/dev):
+            const recipient = context.repo.owner.toLowerCase() === 'misskey-dev' ? '@misskey-dev/dev' : 'リリース担当者の皆さま';
+            const body = `${recipient} へ
 
             リリースが提案されています :rocket:
 

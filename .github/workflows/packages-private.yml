@@ -8,6 +8,7 @@ on:
       - beta
       - io
       - host
+      - nijimiss
     paths:
       - packages-private/**
       - packages/shared/eslint.config.js
