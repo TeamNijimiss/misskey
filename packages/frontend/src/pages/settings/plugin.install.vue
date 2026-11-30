@@ -35,7 +35,7 @@ async function install() {
 	if (!code.value) return;
 
 	try {
-		await installPlugin(code.value);
+		if (!await installPlugin(code.value)) return;
 		os.success();
 		code.value = null;
 

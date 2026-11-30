@@ -207,7 +207,7 @@ async function install() {
 		case 'plugin':
 			if (!data.value.meta) return;
 			try {
-				await installPlugin(data.value.raw, data.value.meta as AiScriptPluginMeta);
+				if (!await installPlugin(data.value.raw, data.value.meta as AiScriptPluginMeta)) return;
 				os.success();
 				window.setTimeout(() => {
 					close_();
