@@ -7505,6 +7505,10 @@ export interface Locale extends ILocale {
          */
         "local": string;
         /**
+         * メディアタイムラインには、ソーシャルタイムラインの投稿のうち、画像や動画などのファイルが添付されたものが表示されます。
+         */
+        "media": string;
+        /**
          * ソーシャルタイムラインには、ホームタイムラインとローカルタイムラインの投稿が両方表示されます。
          */
         "social": string;

@@ -34,7 +34,7 @@ export function isBasicTimeline(timeline: string): timeline is BasicTimelineType
 	return basicTimelineTypes.includes(timeline as BasicTimelineType);
 }
 
-export function isDescriptionTimeline(timeline: string): timeline is 'home' | 'local' | 'social' | 'global' {
+export function isDescriptionTimeline(timeline: string): boolean {
 	return timeline === 'home' || timeline === 'local' || timeline === 'social' || timeline === 'global';
 }
 
