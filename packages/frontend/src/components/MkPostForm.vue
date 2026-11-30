@@ -78,7 +78,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 			</template>
 		</I18n> - <button class="_textButton" @click="cancelSchedule()">{{ i18n.ts.cancel }}</button>
 		<div v-if="scheduledTimeExceededPolicy" style="margin-top: 4px; color: var(--MI_THEME-infoWarnFg)">
-			<Mfm :text="i18n.tsx._postForm.policyScheduleNoteMaxDaysExceeded({ max: $i.policies.scheduleNoteMaxDays })"/>
+			<Mfm :text="i18n.tsx._postForm.policyScheduleNoteMaxDaysExceeded({ max: schedulePolicies.scheduleNoteMaxDays })"/>
 		</div>
 	</MkInfo>
 	<MkInfo v-if="hasNotSpecifiedMentions" warn :class="$style.hasNotSpecifiedMentions">{{ i18n.ts.notSpecifiedMentionWarning }} - <button class="_textButton" @click="addMissingMention()">{{ i18n.ts.add }}</button></MkInfo>
@@ -113,7 +113,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 			<button v-tooltip="i18n.ts.poll" class="_button" :class="[$style.footerButton, { [$style.footerButtonActive]: poll }]" @click="togglePoll"><i class="ti ti-chart-arrows"></i></button>
 			<button v-tooltip="i18n.ts.useCw" class="_button" :class="[$style.footerButton, { [$style.footerButtonActive]: useCw }]" @click="useCw = !useCw"><i class="ti ti-eye-off"></i></button>
 			<button v-tooltip="i18n.ts.hashtags" class="_button" :class="[$style.footerButton, { [$style.footerButtonActive]: withHashtags }]" @click="withHashtags = !withHashtags"><i class="ti ti-hash"></i></button>
-			<button v-if="$i.policies.canScheduleNote && $i.policies.scheduleNoteLimit > 0" v-tooltip="i18n.ts.schedulePost" class="_button" :class="$style.footerButton" @click="schedule"><i class="ti ti-calendar-clock"></i></button>
+			<button v-if="canScheduleNote" v-tooltip="i18n.ts.schedulePost" class="_button" :class="$style.footerButton" @click="schedule"><i class="ti ti-calendar-clock"></i></button>
 			<button v-tooltip="i18n.ts.mention" class="_button" :class="$style.footerButton" @click="insertMention"><i class="ti ti-at"></i></button>
 			<button v-if="showAddMfmFunction" v-tooltip="i18n.ts.addMfmFunction" :class="['_button', $style.footerButton]" @click="insertMfmFunction"><i class="ti ti-palette"></i></button>
 			<button v-if="postFormActions.length > 0" v-tooltip="i18n.ts.plugins" class="_button" :class="$style.footerButton" @click="showActions"><i class="ti ti-plug"></i></button>
@@ -234,12 +234,15 @@ if (props.initialVisibleUsers) {
 	props.initialVisibleUsers.forEach(u => pushVisibleUser(u));
 }
 const reactionAcceptance = ref(store.s.reactionAcceptance);
+const postAccount = ref<Misskey.entities.MeDetailed | null>(null);
+const schedulePolicies = computed(() => (postAccount.value ?? $i).policies);
+const canScheduleNote = computed(() => schedulePolicies.value.canScheduleNote && schedulePolicies.value.scheduleNoteLimit > 0);
 const scheduledAt = ref<number | null>(null);
 const noExtractMentions = ref(false);
 const noExtractHashtags = ref(false);
 const noExtractEmojis = ref(false);
 const scheduledTimeExceededPolicy = computed(() =>
-	scheduledAt.value != null ? (scheduledAt.value - Date.now()) / 86_400_000 > $i.policies.scheduleNoteMaxDays : false
+	scheduledAt.value != null ? (scheduledAt.value - Date.now()) / 86_400_000 > schedulePolicies.value.scheduleNoteMaxDays : false
 );
 const autocompleteTextareaInput = ref<Autocomplete | null>(null);
 const autocompleteCwInput = ref<Autocomplete | null>(null);
@@ -351,7 +354,7 @@ const canPost = computed((): boolean => {
 		&& (textLength.value <= maxTextLength.value)
 		&& (files.value.length <= 16)
 		&& (!poll.value || poll.value.choices.length >= 2)
-		&& !scheduledTimeExceededPolicy.value
+		&& (scheduledAt.value == null || (canScheduleNote.value && !scheduledTimeExceededPolicy.value))
 	;
 });
 
@@ -721,7 +724,7 @@ function showOtherSettings() {
 			}
 			saveServerDraft();
 		},
-	}, ...($i.policies.canScheduleNote && $i.policies.scheduleNoteLimit > 0 ? [{
+	}, ...(canScheduleNote.value ? [{
 		icon: 'ti ti-calendar-time',
 		text: i18n.ts.schedulePost + '...',
 		action: () => {
@@ -934,14 +937,28 @@ function onDrop(ev: DragEvent): void {
 	//#endregion
 }
 
+async function getPostAccountToken(): Promise<string | null> {
+	const accountId = postAccount.value?.id;
+	if (accountId == null) return $i.token;
+
+	const account = (await getAccounts()).find(x => x.host === host && x.id === accountId);
+	if (account?.token) return account.token;
+
+	await os.alert({ type: 'error', text: 'cannot find the token of the selected account.' });
+	return null;
+}
+
 async function saveServerDraft(options: {
 	isActuallyScheduled?: boolean;
 } = {}) {
-	if (draftProcessing.value) return;
+	if (draftProcessing.value) return false;
 	draftProcessing.value = true;
 	try {
+		const token = await getPostAccountToken();
+		if (token == null) return false;
 		if (uploader.items.value.some(x => x.uploaded == null)) {
 			await uploadFiles();
+			if (uploader.items.value.some(x => x.uploaded == null)) return false;
 		}
 
 		const data = {
@@ -967,15 +984,16 @@ async function saveServerDraft(options: {
 		};
 
 		if (serverDraftId.value == null) {
-			const result = await os.apiWithDialog('notes/drafts/create', data);
+			const result = await os.apiWithDialog('notes/drafts/create', data, token);
 			serverDraftId.value = result.createdDraft.id;
 		} else {
 			const result = await os.apiWithDialog('notes/drafts/update', {
 				...data,
 				draftId: serverDraftId.value,
-			});
+			}, token);
 			serverDraftId.value = result.updatedDraft.id;
 		}
+		return true;
 	} finally {
 		draftProcessing.value = false;
 	}
@@ -1010,22 +1028,12 @@ async function post(ev?: PointerEvent) {
 		}
 	}
 
+	if (props.mock) return;
+
 	if (scheduledAt.value != null) {
-		if (uploader.items.value.some(x => x.uploaded == null)) {
-			await uploadFiles();
-
-			// アップロード失敗したものがあったら中止
-			if (uploader.items.value.some(x => x.uploaded == null)) {
-				return;
-			}
-		}
-
-		await postAsScheduled();
-		clear();
+		if (await saveServerDraft({ isActuallyScheduled: true })) clear();
 		return;
 	}
-
-	if (props.mock) return;
 
 	if (visibility.value === 'public' && (
 		(useCw.value && cw.value != null && cw.value.trim() !== '' && isAnnoying(cw.value)) || // CWが迷惑になる場合
@@ -1111,21 +1119,8 @@ async function post(ev?: PointerEvent) {
 		}
 	}
 
-	let token: string | undefined = undefined;
-
-	if (postAccount.value) {
-		const storedAccounts = await getAccounts();
-		const storedAccount = storedAccounts.find(x => x.id === postAccount.value?.id);
-		if (storedAccount && storedAccount.token != null) {
-			token = storedAccount.token;
-		} else {
-			await os.alert({
-				type: 'error',
-				text: 'cannot find the token of the selected account.',
-			});
-			return;
-		}
-	}
+	const token = await getPostAccountToken();
+	if (token == null) return;
 
 	const draftToDelete = serverDraftId.value;
 	saveFormState();
@@ -1193,7 +1188,7 @@ async function post(ev?: PointerEvent) {
 
 			if (draftToDelete != null) {
 				try {
-					await misskeyApi('notes/drafts/delete', { draftId: draftToDelete });
+					await misskeyApi('notes/drafts/delete', { draftId: draftToDelete }, token);
 				} catch (err) {
 					console.error(err);
 				}
@@ -1209,14 +1204,6 @@ async function post(ev?: PointerEvent) {
 		emit('postError');
 	});
 	emit('posting');
-}
-
-async function postAsScheduled() {
-	if (props.mock) return;
-
-	await saveServerDraft({
-		isActuallyScheduled: true,
-	});
 }
 
 function cancel() {
@@ -1310,8 +1297,6 @@ function showActions(ev: PointerEvent) {
 	})), ev.currentTarget ?? ev.target);
 }
 
-const postAccount = ref<Misskey.entities.UserDetailed | null>(null);
-
 // 明示保存の下書きとは別に、この端末の書きかけを保持する。
 const formState = reactive({
 	text, useCw, cw, visibility, localOnly, files, poll, visibleUsers,
@@ -1362,7 +1347,7 @@ async function restoreFormState() {
 		if (typeof state.text !== 'string' || !Array.isArray(state.files) || !Array.isArray(state.visibleUsers)
 			|| !Misskey.noteVisibilities.includes(state.visibility) || typeof state.localOnly !== 'boolean'
 			|| typeof state.dimension !== 'number') return;
-		let account: Misskey.entities.UserDetailed | null = null;
+		let account: Misskey.entities.MeDetailed | null = null;
 		if (postAccountId != null) {
 			const stored = (await getAccounts()).find(x => x.host === host && x.id === postAccountId && x.token != null);
 			if (!stored?.user) return;
@@ -1389,14 +1374,14 @@ async function openAccountMenu(ev: PointerEvent) {
 	const items = await getAccountMenu({
 		withExtraOperation: false,
 		includeCurrentAccount: true,
+		localOnly: true,
 		active: postAccount.value != null ? postAccount.value.id : $i.id,
 		onChoose: (account) => {
-			if (account.id === $i.id) {
-				postAccount.value = null;
-			} else {
+			if (draftProcessing.value || posting.value) return;
+			if (account.id !== (postAccount.value?.id ?? $i.id)) {
 				serverDraftId.value = null;
-				postAccount.value = account;
 			}
+			postAccount.value = account.id === $i.id ? null : account;
 		},
 	});
 

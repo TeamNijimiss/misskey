@@ -268,6 +268,7 @@ export async function switchAccount(host: string, id: string, initialUsername?: 
 
 export async function getAccountMenu(opts: {
 	includeCurrentAccount?: boolean;
+	localOnly?: boolean;
 	withExtraOperation: boolean;
 	active?: Misskey.entities.User['id'];
 	onChoose?: (account: Misskey.entities.MeDetailed) => void;
@@ -330,7 +331,7 @@ export async function getAccountMenu(opts: {
 	}
 
 	const accountItems = (await getAccounts())
-		.filter(account => account.id !== me.id)
+		.filter(account => account.id !== me.id && (!opts.localOnly || account.host === host))
 		.map(account => createItem(account.host, account.id, account.username, account.user, account.token));
 
 	if (opts.withExtraOperation) {
