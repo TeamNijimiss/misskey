@@ -4,7 +4,7 @@
  */
 
 import { Inject, Injectable } from '@nestjs/common';
-import { EntityNotFoundError, In } from 'typeorm';
+import { EntityNotFoundError, In, IsNull } from 'typeorm';
 import { ModuleRef } from '@nestjs/core';
 import { DI } from '@/di-symbols.js';
 import type { Packed } from '@/misc/json-schema.js';
@@ -25,6 +25,16 @@ import type { CustomEmojiService } from '../CustomEmojiService.js';
 import type { ReactionService } from '../ReactionService.js';
 import type { UserEntityService } from './UserEntityService.js';
 import type { DriveFileEntityService } from './DriveFileEntityService.js';
+
+type NoteVisibilityFields = Pick<Packed<'Note'>, 'visibility' | 'userId' | 'visibleUserIds' | 'mentions'> & {
+	createdAt: string | Date;
+	user: {
+		requireSigninToViewContents?: boolean;
+		makeNotesHiddenBefore?: number | null;
+		makeNotesFollowersOnlyBefore?: number | null;
+	};
+	reply?: Pick<MiNote, 'userId'> | null;
+};
 
 // is-renote.tsとよしなにリンク
 function isPureRenote(note: MiNote): note is MiNote & { renoteId: MiNote['id']; renote: MiNote } {
@@ -112,7 +122,7 @@ export class NoteEntityService implements OnModuleInit {
 	}
 
 	@bindThis
-	private treatVisibility(packedNote: Packed<'Note'>): Packed<'Note'>['visibility'] {
+	private treatVisibility(packedNote: NoteVisibilityFields): Packed<'Note'>['visibility'] {
 		if (packedNote.visibility === 'public' || packedNote.visibility === 'home') {
 			const followersOnlyBefore = packedNote.user.makeNotesFollowersOnlyBefore;
 			if (shouldHideNoteByTime(followersOnlyBefore, packedNote.createdAt)) {
@@ -156,7 +166,7 @@ export class NoteEntityService implements OnModuleInit {
 	}
 
 	@bindThis
-	public async shouldHideNote(packedNote: Packed<'Note'>, meId: MiUser['id'] | null): Promise<boolean> {
+	public async shouldHideNote(packedNote: NoteVisibilityFields, meId: MiUser['id'] | null): Promise<boolean> {
 		if (meId === packedNote.userId) return false;
 		// TODO: isVisibleForMe を使うようにしても良さそう(型違うけど)
 
@@ -707,26 +717,57 @@ export class NoteEntityService implements OnModuleInit {
 	}
 
 	@bindThis
-	public async fetchDiffs(noteIds: MiNote['id'][]) {
+	public async fetchDiffs(noteIds: MiNote['id'][], meId: MiUser['id'] | null = null) {
 		if (noteIds.length === 0) return [];
+		if (meId == null && this.meta.ugcVisibilityForVisitor === 'none') return [];
 
-		const notes = await this.notesRepository.find({
+		const fetched = await this.notesRepository.find({
 			where: {
 				id: In(noteIds),
+				...(meId == null && this.meta.ugcVisibilityForVisitor === 'local' ? { userHost: IsNull() } : {}),
 			},
+			relations: { user: true, reply: true },
 			select: {
 				id: true,
+				userId: true,
+				user: {
+					id: true,
+					requireSigninToViewContents: true,
+					makeNotesHiddenBefore: true,
+					makeNotesFollowersOnlyBefore: true,
+				},
 				userHost: true,
+				visibility: true,
+				visibleUserIds: true,
+				mentions: true,
+				reply: { id: true, userId: true },
 				reactions: true,
-				reactionAndUserPairCache: true,
 			},
 		});
 
-		const bufferedReactionsMap = this.meta.enableReactionsBuffering ? await this.reactionsBufferingService.getMany(noteIds) : null;
+		const notes: MiNote[] = [];
+		for (const note of fetched) {
+			if (note.user == null) continue;
+			const visibilityFields = {
+				visibility: note.visibility,
+				userId: note.userId,
+				user: note.user,
+				createdAt: this.idService.parse(note.id).date,
+				visibleUserIds: note.visibleUserIds,
+				mentions: note.mentions,
+				reply: note.reply,
+			};
+			this.treatVisibility(visibilityFields);
+			if (!await this.shouldHideNote(visibilityFields, meId)) {
+				notes.push(note);
+			}
+		}
+		if (notes.length === 0) return [];
+
+		const bufferedReactionsMap = this.meta.enableReactionsBuffering ? await this.reactionsBufferingService.getMany(notes.map(note => note.id)) : null;
 
 		const packings = notes.map(note => {
 			const bufferedReactions = bufferedReactionsMap?.get(note.id);
-			//const reactionAndUserPairCache = note.reactionAndUserPairCache.concat(bufferedReactions.pairs.map(x => x.join('/')));
 
 			const reactions = this.reactionService.convertLegacyReactions(this.reactionsBufferingService.mergeReactions(note.reactions, bufferedReactions?.deltas ?? {}));
 
