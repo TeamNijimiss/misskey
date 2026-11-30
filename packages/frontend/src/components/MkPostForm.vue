@@ -950,12 +950,11 @@ async function getPostAccount(): Promise<UploadAccount | null> {
 	return null;
 }
 
-async function saveServerDraft(options: {
-	isActuallyScheduled?: boolean;
-} = {}) {
+async function saveServerDraft(publishAt?: number) {
 	if (draftProcessing.value) return false;
 	draftProcessing.value = true;
 	try {
+		if (publishAt != null && !await confirmPostVisibility()) return false;
 		const account = await getPostAccount();
 		if (account == null) return false;
 		if (uploader.items.value.some(x => x.uploaded == null)) {
@@ -963,26 +962,32 @@ async function saveServerDraft(options: {
 			if (uploader.items.value.some(x => x.uploaded == null)) return false;
 		}
 
+		const hashtag = getPostHashtag();
+		const draftText = text.value;
+		const input = getPostData(hashtag, publishAt);
+		const note = publishAt == null ? input : await applyPostInterruptors(input);
+		// 本文が書き換わった場合は、Queue が元のハッシュタグをもう一度付けないようにする。
+		const keepHashtag = note.text === input.text;
 		const data = {
-			text: text.value,
-			cw: useCw.value ? cw.value : null,
-			visibility: visibility.value,
-			localOnly: localOnly.value,
-			hashtag: withHashtags.value && hashtags.value.trim() !== '' ? hashtags.value : null,
-			fileIds: files.value.map(f => f.id),
-			poll: poll.value,
-			visibleUserIds: visibility.value === 'specified' ? visibleUsers.value.map(x => x.id) : [],
-			renoteId: renoteTargetNote.value?.id ?? quoteId.value ?? null,
-			replyId: replyTargetNote.value?.id ?? null,
-			channelId: targetChannel.value?.id ?? null,
-			reactionAcceptance: reactionAcceptance.value,
-			dimension: dimension.value,
-			lang: postingLang.value,
-			scheduledAt: scheduledAt.value,
-			isActuallyScheduled: options.isActuallyScheduled ?? false,
-			noExtractMentions: noExtractMentions.value,
-			noExtractHashtags: noExtractHashtags.value,
-			noExtractEmojis: noExtractEmojis.value,
+			text: keepHashtag ? draftText : note.text ?? null,
+			hashtag: keepHashtag ? hashtag : null,
+			cw: note.cw ?? null,
+			visibility: note.visibility ?? input.visibility,
+			localOnly: publishAt == null ? localOnly.value : note.localOnly ?? input.localOnly,
+			fileIds: note.fileIds ?? note.mediaIds ?? [],
+			poll: note.poll ?? null,
+			visibleUserIds: note.visibleUserIds ?? [],
+			renoteId: note.renoteId ?? null,
+			replyId: note.replyId ?? null,
+			channelId: note.channelId ?? null,
+			reactionAcceptance: note.reactionAcceptance ?? null,
+			dimension: note.dimension ?? null,
+			lang: note.lang ?? null,
+			scheduledAt: publishAt == null ? scheduledAt.value : note.scheduledAt ?? publishAt,
+			isActuallyScheduled: publishAt != null,
+			noExtractMentions: note.noExtractMentions ?? false,
+			noExtractHashtags: note.noExtractHashtags ?? false,
+			noExtractEmojis: note.noExtractEmojis ?? false,
 		};
 
 		if (serverDraftId.value == null) {
@@ -1018,25 +1023,7 @@ async function uploadFiles(account: UploadAccount) {
 	}
 }
 
-async function post(ev?: PointerEvent) {
-	if (ev != null) {
-		const el = (ev.currentTarget ?? ev.target) as HTMLElement | null;
-
-		if (el && prefer.s.animation) {
-			const rect = el.getBoundingClientRect();
-			const x = rect.left + (el.offsetWidth / 2);
-			const y = rect.top + (el.offsetHeight / 2);
-			os.popup(MkRippleEffect, { x, y }, {}, 'end');
-		}
-	}
-
-	if (props.mock) return;
-
-	if (scheduledAt.value != null) {
-		if (await saveServerDraft({ isActuallyScheduled: true })) clear();
-		return;
-	}
-
+async function confirmPostVisibility() {
 	if (visibility.value === 'public' && (
 		(useCw.value && cw.value != null && cw.value.trim() !== '' && isAnnoying(cw.value)) || // CWが迷惑になる場合
 		((!useCw.value || cw.value == null || cw.value.trim() === '') && text.value != null && text.value.trim() !== '' && isAnnoying(text.value)) // CWが無い かつ 本文が迷惑になる場合
@@ -1057,25 +1044,23 @@ async function post(ev?: PointerEvent) {
 			}],
 		});
 
-		if (canceled) return;
-		if (result === 'cancel') return;
+		if (canceled || result === 'cancel') return false;
 		if (result === 'home') {
 			visibility.value = 'home';
 		}
 	}
 
-	const account = await getPostAccount();
-	if (account == null) return;
-	if (uploader.items.value.some(x => x.uploaded == null)) {
-		await uploadFiles(account);
+	return true;
+}
 
-		// アップロード失敗したものがあったら中止
-		if (uploader.items.value.some(x => x.uploaded == null)) {
-			return;
-		}
-	}
+function getPostHashtag() {
+	return withHashtags.value && hashtags.value.trim() !== '' ? hashtags.value : null;
+}
 
-	let postData = {
+type PostData = Misskey.Endpoints['notes/create']['req'];
+
+function getPostData(hashtag = getPostHashtag(), publishAt?: number): PostData {
+	const postData = {
 		text: text.value === '' ? null : text.value,
 		// eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
 		fileIds: files.value.length > 0 ? files.value.filter(f => f?.id).map(f => f.id) : undefined,
@@ -1084,7 +1069,7 @@ async function post(ev?: PointerEvent) {
 		channelId: targetChannel.value ? targetChannel.value.id : undefined,
 		poll: poll.value,
 		cw: useCw.value ? cw.value ?? '' : null,
-		localOnly: visibility.value === 'specified' ? false : localOnly.value,
+		localOnly: publishAt == null && visibility.value === 'specified' ? false : localOnly.value,
 		dimension: dimension.value,
 		visibility: visibility.value,
 		visibleUserIds: visibility.value === 'specified' ? visibleUsers.value.map(u => u.id) : undefined,
@@ -1094,10 +1079,12 @@ async function post(ev?: PointerEvent) {
 		noExtractHashtags: noExtractHashtags.value,
 		noExtractEmojis: noExtractEmojis.value,
 		noCreatedNote: true,
+		...(publishAt != null ? { scheduledAt: publishAt } : {}),
 	};
 
-	if (withHashtags.value && hashtags.value && hashtags.value.trim() !== '') {
-		const hashtags_ = hashtags.value.trim().split(' ').map(x => x.startsWith('#') ? x : '#' + x).join(' ');
+	if (hashtag != null) {
+		const tags = publishAt == null ? hashtag.trim().split(' ') : hashtag.trim().split(/\s+/);
+		const hashtags_ = tags.map(x => x.startsWith('#') ? x : '#' + x).join(' ');
 		if (!postData.text) {
 			postData.text = hashtags_;
 		} else {
@@ -1111,17 +1098,54 @@ async function post(ev?: PointerEvent) {
 		}
 	}
 
-	// plugin
+	return postData;
+}
+
+async function applyPostInterruptors(postData: PostData) {
 	const notePostInterruptors = getPluginHandlers('note_post_interruptor');
-	if (notePostInterruptors.length > 0) {
-		for (const interruptor of notePostInterruptors) {
-			try {
-				postData = await interruptor.handler(deepClone(postData)) as typeof postData;
-			} catch (err) {
-				console.error(err);
-			}
+	for (const interruptor of notePostInterruptors) {
+		try {
+			postData = await interruptor.handler(deepClone(postData)) as typeof postData;
+		} catch (err) {
+			console.error(err);
 		}
 	}
+	return postData;
+}
+
+async function post(ev?: PointerEvent) {
+	if (ev != null) {
+		const el = (ev.currentTarget ?? ev.target) as HTMLElement | null;
+
+		if (el && prefer.s.animation) {
+			const rect = el.getBoundingClientRect();
+			const x = rect.left + (el.offsetWidth / 2);
+			const y = rect.top + (el.offsetHeight / 2);
+			os.popup(MkRippleEffect, { x, y }, {}, 'end');
+		}
+	}
+
+	if (props.mock) return;
+
+	if (scheduledAt.value != null) {
+		if (await saveServerDraft(scheduledAt.value)) clear();
+		return;
+	}
+
+	if (!await confirmPostVisibility()) return;
+
+	const account = await getPostAccount();
+	if (account == null) return;
+	if (uploader.items.value.some(x => x.uploaded == null)) {
+		await uploadFiles(account);
+
+		// アップロード失敗したものがあったら中止
+		if (uploader.items.value.some(x => x.uploaded == null)) {
+			return;
+		}
+	}
+
+	const postData = await applyPostInterruptors(getPostData());
 
 	if (account.id !== (postAccount.value?.id ?? $i.id)) return;
 
