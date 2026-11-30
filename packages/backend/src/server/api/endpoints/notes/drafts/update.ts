@@ -5,7 +5,7 @@
 
 import { Injectable } from '@nestjs/common';
 import ms from 'ms';
-import { Endpoint } from '@/server/api/endpoint-base.js';
+import { Endpoint, requireTokenPermission } from '@/server/api/endpoint-base.js';
 import { NoteDraftService } from '@/core/NoteDraftService.js';
 import { MAX_NOTE_TEXT_LENGTH } from '@/const.js';
 import { NoteDraftEntityService } from '@/core/entities/NoteDraftEntityService.js';
@@ -275,7 +275,7 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 		private noteDraftService: NoteDraftService,
 		private noteDraftEntityService: NoteDraftEntityService,
 	) {
-		super(meta, paramDef, async (ps, me) => {
+		super(meta, paramDef, async (ps, me, token) => {
 			const draft = await this.noteDraftService.update(me, ps.draftId, {
 				fileIds: ps.fileIds,
 				...(ps.poll === undefined ? {} : {
@@ -304,7 +304,7 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 				noExtractMentions: ps.noExtractMentions,
 				noExtractHashtags: ps.noExtractHashtags,
 				noExtractEmojis: ps.noExtractEmojis,
-			}).catch((err) => {
+			}, () => requireTokenPermission(token, 'write:notes')).catch((err) => {
 				if (err instanceof IdentifiableError) {
 					switch (err.id) {
 						case '49cd6b9d-848e-41ee-b0b9-adaca711a6b1':

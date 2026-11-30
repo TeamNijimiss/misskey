@@ -21,7 +21,7 @@ import { TelemetryService } from '@/core/telemetry/TelemetryService.js';
 import type { Config } from '@/config.js';
 import { MetaService } from '@/core/MetaService.js';
 import { IdentifiableError } from '@/misc/identifiable-error.js';
-import { ApiError, enrollmentRequired } from './error.js';
+import { ApiError, enrollmentRequired, insufficientPermissions } from './error.js';
 import { RateLimiterService } from './RateLimiterService.js';
 import { ApiLoggerService } from './ApiLoggerService.js';
 import { AuthenticateService, AuthenticationError } from './AuthenticateService.js';
@@ -529,12 +529,7 @@ export class ApiCallService implements OnApplicationShutdown {
 
 		if (token && ((ep.meta.kind && !token.permission.some(p => p === ep.meta.kind))
 			|| (!ep.meta.kind && (ep.meta.requireModerator || ep.meta.requireAdmin || (ep.meta.requireCredential && ep.meta.kind !== null))))) {
-			throw new ApiError({
-				message: 'Your app does not have the necessary permissions to use this endpoint.',
-				code: 'PERMISSION_DENIED',
-				kind: 'permission',
-				id: '1370e5b7-d4eb-4566-bb1d-7748ee6a1838',
-			});
+			throw new ApiError(insufficientPermissions);
 		}
 
 		// Cast non JSON input

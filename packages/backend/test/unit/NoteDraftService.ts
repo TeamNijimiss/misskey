@@ -4,12 +4,15 @@
  */
 
 import { describe, expect, vi, test } from 'vitest';
+import CreateDraft from '@/server/api/endpoints/notes/drafts/create.js';
+import UpdateDraft from '@/server/api/endpoints/notes/drafts/update.js';
+import DeleteDraft from '@/server/api/endpoints/notes/drafts/delete.js';
 import { INVALID_SCHEDULED_NOTE_ID, NoteDraftService } from '@/core/NoteDraftService.js';
 import type { MiNoteDraft } from '@/models/NoteDraft.js';
 
 function updateQueryBuilder(updated: MiNoteDraft): any {
 	const builder: any = {};
-	for (const method of ['update', 'set', 'where', 'andWhere', 'returning']) {
+	for (const method of ['update', 'delete', 'set', 'where', 'andWhere', 'returning']) {
 		builder[method] = vi.fn(() => builder);
 	}
 	builder.execute = vi.fn(async () => ({ raw: [updated], affected: 1 }));
@@ -167,5 +170,46 @@ describe('NoteDraftService', () => {
 			isActuallyScheduled: true,
 			scheduledAt: new Date(Date.now() + 60_000),
 		})).rejects.toMatchObject({ id: INVALID_SCHEDULED_NOTE_ID });
+	});
+});
+
+describe('連携アプリの予約投稿権限', () => {
+	const me = { id: 'userid' } as never;
+	const accountOnly = { permission: ['write:account'] } as never;
+	const withNotes = { permission: ['write:account', 'write:notes'] } as never;
+	const packer = { pack: vi.fn(async (draft: MiNoteDraft) => draft) };
+
+	test('公開予約の作成には投稿権限が必要で通常の下書き保存は従来どおり', async () => {
+		const drafts = { create: vi.fn(async () => ({ id: 'draftid' })) };
+		const endpoint = new CreateDraft(drafts as never, packer as never);
+		await expect(endpoint.exec({ isActuallyScheduled: true }, me, accountOnly)).rejects.toMatchObject({ code: 'PERMISSION_DENIED' });
+		expect(drafts.create).not.toHaveBeenCalled();
+		await endpoint.exec({ scheduledAt: Date.now() + 60_000 }, me, accountOnly);
+		await endpoint.exec({ isActuallyScheduled: true }, me, withNotes);
+		await endpoint.exec({ isActuallyScheduled: true }, me, null);
+		expect(drafts.create).toHaveBeenCalledTimes(3);
+	});
+
+	test('予約済みの編集・解除・削除と通常下書きの予約化に投稿権限を要求する', async () => {
+		const draft = { id: 'draftid', isActuallyScheduled: true, reservedNoteId: null } as MiNoteDraft;
+		const { service, builder } = serviceFor(draft, draft);
+		const update = new UpdateDraft(service, packer as never);
+		const remove = new DeleteDraft(service);
+		const params = { draftId: draft.id };
+		const denied = { code: 'PERMISSION_DENIED', kind: 'permission' };
+
+		await expect(update.exec({ ...params, text: '編集' }, me, accountOnly)).rejects.toMatchObject(denied);
+		await expect(update.exec({ ...params, isActuallyScheduled: false }, me, accountOnly)).rejects.toMatchObject(denied);
+		await expect(remove.exec(params, me, accountOnly)).rejects.toMatchObject(denied);
+		draft.isActuallyScheduled = false;
+		await expect(update.exec({ ...params, isActuallyScheduled: true }, me, accountOnly)).rejects.toMatchObject(denied);
+		expect(builder.execute).not.toHaveBeenCalled();
+
+		await update.exec({ ...params, text: '編集' }, me, accountOnly);
+		await remove.exec(params, me, accountOnly);
+		expect(builder.andWhere).toHaveBeenCalledWith('"isActuallyScheduled" = :wasScheduled', { wasScheduled: false });
+		draft.isActuallyScheduled = true;
+		await remove.exec(params, me, withNotes);
+		expect(builder.andWhere).toHaveBeenCalledWith('"isActuallyScheduled" = :wasScheduled', { wasScheduled: true });
 	});
 });

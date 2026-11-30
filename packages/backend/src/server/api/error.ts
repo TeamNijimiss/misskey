@@ -5,6 +5,13 @@
 
 type E = { message: string, code: string, id: string, kind?: 'client' | 'server' | 'permission', httpStatusCode?: number };
 
+export const insufficientPermissions = {
+	message: 'Your app does not have the necessary permissions to use this endpoint.',
+	code: 'PERMISSION_DENIED',
+	kind: 'permission',
+	id: '1370e5b7-d4eb-4566-bb1d-7748ee6a1838',
+} as const;
+
 export const enrollmentRequired = {
 	message: 'Two-factor enrollment is required.',
 	code: 'TWO_FACTOR_ENROLLMENT_REQUIRED',

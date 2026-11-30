@@ -114,7 +114,7 @@ export class NoteDraftService {
 	}
 
 	@bindThis
-	public async update(me: MiLocalUser, draftId: MiNoteDraft['id'], data: Partial<NoteDraftOptions>): Promise<MiNoteDraft> {
+	public async update(me: MiLocalUser, draftId: MiNoteDraft['id'], data: Partial<NoteDraftOptions>, authorizeSchedule?: () => void): Promise<MiNoteDraft> {
 		const draft = await this.noteDraftsRepository.findOneBy({
 			id: draftId,
 			userId: me.id,
@@ -123,6 +123,7 @@ export class NoteDraftService {
 		if (draft == null) {
 			throw new IdentifiableError('49cd6b9d-848e-41ee-b0b9-adaca711a6b1', 'No such note draft');
 		}
+		if (draft.isActuallyScheduled || data.isActuallyScheduled) authorizeSchedule?.();
 		if (draft.reservedNoteId != null) {
 			throw new IdentifiableError('49cd6b9d-848e-41ee-b0b9-adaca711a6b1', 'No such note draft');
 		}
@@ -177,6 +178,7 @@ export class NoteDraftService {
 			.where('id = :id', { id: draftId })
 			.andWhere('"userId" = :userId', { userId: me.id })
 			.andWhere('"reservedNoteId" IS NULL')
+			.andWhere('"isActuallyScheduled" = :wasScheduled', { wasScheduled: draft.isActuallyScheduled })
 			.returning('*')
 			.execute()
 			.then((response) => response.raw[0]);
@@ -194,7 +196,7 @@ export class NoteDraftService {
 	}
 
 	@bindThis
-	public async delete(me: MiLocalUser, draftId: MiNoteDraft['id']): Promise<void> {
+	public async delete(me: MiLocalUser, draftId: MiNoteDraft['id'], authorizeSchedule?: () => void): Promise<void> {
 		const draft = await this.noteDraftsRepository.findOneBy({
 			id: draftId,
 			userId: me.id,
@@ -203,6 +205,7 @@ export class NoteDraftService {
 		if (draft == null) {
 			throw new IdentifiableError('49cd6b9d-848e-41ee-b0b9-adaca711a6b1', 'No such note draft');
 		}
+		if (draft.isActuallyScheduled) authorizeSchedule?.();
 		if (draft.reservedNoteId != null) {
 			throw new IdentifiableError('49cd6b9d-848e-41ee-b0b9-adaca711a6b1', 'No such note draft');
 		}
@@ -211,6 +214,7 @@ export class NoteDraftService {
 			.where('id = :id', { id: draftId })
 			.andWhere('"userId" = :userId', { userId: me.id })
 			.andWhere('"reservedNoteId" IS NULL')
+			.andWhere('"isActuallyScheduled" = :wasScheduled', { wasScheduled: draft.isActuallyScheduled })
 			.execute();
 		if (result.affected !== 1) {
 			throw new IdentifiableError('49cd6b9d-848e-41ee-b0b9-adaca711a6b1', 'No such note draft');

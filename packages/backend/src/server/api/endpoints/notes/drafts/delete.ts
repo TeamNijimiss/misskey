@@ -4,7 +4,8 @@
  */
 
 import { Injectable } from '@nestjs/common';
-import { Endpoint } from '@/server/api/endpoint-base.js';
+import { IdentifiableError } from '@/misc/identifiable-error.js';
+import { Endpoint, requireTokenPermission } from '@/server/api/endpoint-base.js';
 import { NoteDraftService } from '@/core/NoteDraftService.js';
 import { ApiError } from '../../../error.js';
 
@@ -45,17 +46,15 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 	constructor(
 		private noteDraftService: NoteDraftService,
 	) {
-		super(meta, paramDef, async (ps, me) => {
-			const draft = await this.noteDraftService.get(me, ps.draftId);
-			if (draft == null) {
-				throw new ApiError(meta.errors.noSuchNoteDraft);
+		super(meta, paramDef, async (ps, me, token) => {
+			try {
+				await this.noteDraftService.delete(me, ps.draftId, () => requireTokenPermission(token, 'write:notes'));
+			} catch (err) {
+				if (err instanceof IdentifiableError && err.id === meta.errors.noSuchNoteDraft.id) {
+					throw new ApiError(meta.errors.noSuchNoteDraft);
+				}
+				throw err;
 			}
-
-			if (draft.userId !== me.id) {
-				throw new ApiError(meta.errors.accessDenied);
-			}
-
-			await this.noteDraftService.delete(me, draft.id);
 		});
 	}
 }
