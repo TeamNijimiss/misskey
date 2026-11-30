@@ -45,6 +45,8 @@ SPDX-License-Identifier: AGPL-3.0-only
 <script lang="ts" setup>
 import { inject } from 'vue';
 import * as Misskey from 'misskey-js';
+import type { UploadAccount } from '@/utility/drive.js';
+import { $i } from '@/i.js';
 import type { MenuItem } from '@/types/menu';
 import { copyToClipboard } from '@/utility/copy-to-clipboard';
 import MkDriveFileThumbnail from '@/components/MkDriveFileThumbnail.vue';
@@ -60,6 +62,7 @@ import { isPreviewable, getType } from '@/utility/lightbox.js';
 
 const props = defineProps<{
 	modelValue: Misskey.entities.DriveFile[];
+	getAccount: () => Promise<UploadAccount | null>;
 	detachMediaFn?: (id: string) => void;
 }>();
 
@@ -85,7 +88,7 @@ function detachMedia(id: string) {
 	}
 }
 
-async function detachAndDeleteMedia(file: Misskey.entities.DriveFile) {
+async function detachAndDeleteMedia(file: Misskey.entities.DriveFile, account: UploadAccount) {
 	if (mock) return;
 
 	detachMedia(file.id);
@@ -98,12 +101,12 @@ async function detachAndDeleteMedia(file: Misskey.entities.DriveFile) {
 
 	await os.apiWithDialog('drive/files/delete', {
 		fileId: file.id,
-	});
+	}, account.token);
 
-	globalEvents.emit('driveFilesDeleted', [file]);
+	if (account.id === $i?.id) globalEvents.emit('driveFilesDeleted', [file]);
 }
 
-function toggleSensitive(file: Misskey.entities.DriveFile) {
+function toggleSensitive(file: Misskey.entities.DriveFile, { token }: UploadAccount) {
 	if (mock) {
 		emit('changeSensitive', file, !file.isSensitive);
 		return;
@@ -112,18 +115,18 @@ function toggleSensitive(file: Misskey.entities.DriveFile) {
 	misskeyApi('drive/files/update', {
 		fileId: file.id,
 		isSensitive: !file.isSensitive,
-	}).then(() => {
+	}, token).then(() => {
 		emit('changeSensitive', file, !file.isSensitive);
 	});
 }
 
-async function toggleAiGenerated(file: Misskey.entities.DriveFile) {
+async function toggleAiGenerated(file: Misskey.entities.DriveFile, { token }: UploadAccount) {
 	const value = !file.isAiGenerated;
-	if (!mock) await os.apiWithDialog('drive/files/update', { fileId: file.id, isAiGenerated: value });
+	if (!mock) await os.apiWithDialog('drive/files/update', { fileId: file.id, isAiGenerated: value }, token);
 	emit('changeAiGenerated', file, value);
 }
 
-async function rename(file: Misskey.entities.DriveFile) {
+async function rename(file: Misskey.entities.DriveFile, { token }: UploadAccount) {
 	if (mock) return;
 
 	const { canceled, result } = await os.inputText({
@@ -135,13 +138,13 @@ async function rename(file: Misskey.entities.DriveFile) {
 	misskeyApi('drive/files/update', {
 		fileId: file.id,
 		name: result,
-	}).then(() => {
+	}, token).then(() => {
 		emit('changeName', file, result);
 		file.name = result;
 	});
 }
 
-async function describe(file: Misskey.entities.DriveFile) {
+async function describe(file: Misskey.entities.DriveFile, { token }: UploadAccount) {
 	if (mock) return;
 
 	const { dispose } = await os.popupAsyncWithDialog(import('@/components/MkFileCaptionEditWindow.vue').then(x => x.default), {
@@ -153,7 +156,7 @@ async function describe(file: Misskey.entities.DriveFile) {
 			misskeyApi('drive/files/update', {
 				fileId: file.id,
 				comment: comment,
-			}).then(() => {
+			}, token).then(() => {
 				file.comment = comment;
 			});
 		},
@@ -166,22 +169,29 @@ function showFileMenu(file: Misskey.entities.DriveFile, ev: PointerEvent | Keybo
 
 	const menuItems: MenuItem[] = [];
 
+	function withAccount(action: (file: Misskey.entities.DriveFile, account: UploadAccount) => void | Promise<void>) {
+		return async () => {
+			const account = await props.getAccount();
+			if (account != null) await action(file, account);
+		};
+	}
+
 	menuItems.push({
 		text: i18n.ts.renameFile,
 		icon: 'ti ti-forms',
-		action: () => { rename(file); },
+		action: withAccount(rename),
 	}, {
 		text: file.isSensitive ? i18n.ts.unmarkAsSensitive : i18n.ts.markAsSensitive,
 		icon: file.isSensitive ? 'ti ti-eye' : 'ti ti-eye-exclamation',
-		action: () => { toggleSensitive(file); },
+		action: withAccount(toggleSensitive),
 	}, {
 		text: file.isAiGenerated ? i18n.ts.unmarkAsAiGenerated : i18n.ts.markAsAiGenerated,
 		icon: file.isAiGenerated ? 'ti ti-robot-off' : 'ti ti-robot',
-		action: () => toggleAiGenerated(file),
+		action: withAccount(toggleAiGenerated),
 	}, {
 		text: i18n.ts.describeFile,
 		icon: 'ti ti-text-caption',
-		action: () => { describe(file); },
+		action: withAccount(describe),
 	});
 
 	if (isPreviewable(file.type)) {
@@ -221,7 +231,7 @@ function showFileMenu(file: Misskey.entities.DriveFile, ev: PointerEvent | Keybo
 		text: i18n.ts.deleteFile,
 		icon: 'ti ti-trash',
 		danger: true,
-		action: () => { detachAndDeleteMedia(file); },
+		action: withAccount(detachAndDeleteMedia),
 	});
 
 	if (prefer.s.devMode) {

@@ -16,6 +16,7 @@ import { i18n } from '@/i18n.js';
 import { prefer } from '@/preferences.js';
 import { isWebpSupported } from '@/utility/isWebpSupported.js';
 import { uploadFile, UploadAbortedError } from '@/utility/drive.js';
+import type { UploadAccount } from '@/utility/drive.js';
 import type { Content } from '@/components/MkLightbox.item.vue';
 import * as os from '@/os.js';
 import { isPreviewable, getType } from '@/utility/lightbox.js';
@@ -113,6 +114,7 @@ function getCompressionSettings(level: 0 | 1 | 2 | 3) {
 
 export function useUploader(options: {
 	folderId?: string | null;
+	getUploadAccount?: () => Promise<UploadAccount | null>;
 	multiple?: boolean;
 	features?: UploaderFeatures;
 } = {}) {
@@ -554,48 +556,43 @@ export function useUploader(options: {
 		return menu;
 	}
 
-	async function uploadOne(item: UploaderItem): Promise<void> {
+	async function uploadOne(item: UploaderItem, selectedAccount?: UploadAccount): Promise<void> {
 		item.uploadFailed = false;
 		item.uploading = true;
-
-		const { filePromise, abort } = uploadFile(item.preprocessedFile ?? item.file, {
-			name: getUploadName(item),
-			folderId: options.folderId === undefined ? prefer.s.uploadFolder : options.folderId,
-			isSensitive: item.isSensitive ?? false,
-			caption: item.caption ?? null,
-			onProgress: (progress) => {
-				if (item.progress == null) {
+		item.aborted = false;
+		try {
+			const account = selectedAccount ?? (options.getUploadAccount ? await options.getUploadAccount() : $i);
+			if (account == null || item.aborted || !items.value.includes(item)) {
+				item.uploadFailed = true;
+				return;
+			}
+			const defaultFolder = account.id === $i.id ? prefer.s.uploadFolder : null;
+			const { filePromise, abort } = uploadFile(item.preprocessedFile ?? item.file, {
+				account,
+				name: getUploadName(item),
+				folderId: options.folderId === undefined ? defaultFolder : options.folderId,
+				isSensitive: item.isSensitive ?? false,
+				caption: item.caption ?? null,
+				onProgress: (progress) => {
 					item.progress = { max: progress.total, value: progress.loaded };
-				} else {
-					item.progress.value = progress.loaded;
-					item.progress.max = progress.total;
-				}
-			},
-		});
-
-		item.abort = () => {
-			item.abort = null;
-			abort();
-			item.uploading = false;
-			item.uploadFailed = true;
-		};
-
-		await filePromise.then((file) => {
-			item.uploaded = file;
-			item.abort = null;
+				},
+			});
+			item.abort = abort;
+			item.uploaded = await filePromise;
 			events.emit('itemUploaded', { item });
-		}).catch(err => {
+		} catch (err) {
 			item.uploadFailed = true;
 			item.progress = null;
 			if (!(err instanceof UploadAbortedError)) {
 				throw err;
 			}
-		}).finally(() => {
+		} finally {
+			item.abort = null;
 			item.uploading = false;
-		});
+		}
 	}
 
-	async function upload() { // エラーハンドリングなどを考慮してシーケンシャルにやる
+	async function upload(account?: UploadAccount) { // エラーハンドリングなどを考慮してシーケンシャルにやる
 		items.value = items.value.map(item => ({
 			...item,
 			aborted: false,
@@ -609,7 +606,7 @@ export function useUploader(options: {
 				continue;
 			}
 
-			await uploadOne(item);
+			await uploadOne(item, account);
 		}
 	}
 

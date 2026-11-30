@@ -23,6 +23,8 @@ type UploadReturnType = {
 	abort: () => void;
 };
 
+export type UploadAccount = Pick<Misskey.entities.MeDetailed, 'id' | 'policies'> & { token: string };
+
 export class UploadAbortedError extends Error {
 	constructor() {
 		super('Upload aborted');
@@ -30,6 +32,7 @@ export class UploadAbortedError extends Error {
 }
 
 export function uploadFile(file: File | Blob, options: {
+	account?: UploadAccount;
 	name?: string;
 	folderId?: string | null;
 	isSensitive?: boolean;
@@ -41,7 +44,8 @@ export function uploadFile(file: File | Blob, options: {
 	const { signal } = abortController;
 
 	const filePromise = new Promise<Misskey.entities.DriveFile>((resolve, reject) => {
-		if ($i == null) return reject();
+		const account = options.account ?? $i;
+		if (account == null) return reject();
 
 		// こっち側で検出するMIME typeとサーバーで検出するMIME typeは異なる場合があるため、こっち側ではやらないことにする
 		// https://github.com/misskey-dev/misskey/issues/16091
@@ -60,7 +64,7 @@ export function uploadFile(file: File | Blob, options: {
 		//	return reject();
 		//}
 
-		if ((file.size > instance.maxFileSize) || (file.size > ($i.policies.maxFileSizeMb * 1024 * 1024))) {
+		if ((file.size > instance.maxFileSize) || (file.size > (account.policies.maxFileSizeMb * 1024 * 1024))) {
 			os.alert({
 				type: 'error',
 				title: i18n.ts.failedToUpload,
@@ -75,7 +79,7 @@ export function uploadFile(file: File | Blob, options: {
 
 		xhr.open('POST', apiUrl + '/drive/files/create', true);
 		xhr.withCredentials = true;
-		xhr.setRequestHeader('Authorization', `Bearer ${$i.token}`);
+		xhr.setRequestHeader('Authorization', `Bearer ${account.token}`);
 		xhr.setRequestHeader('X-Client-Transaction-Id', generateClientTransactionId('upload'));
 		xhr.onload = ((ev: ProgressEvent<XMLHttpRequest>) => {
 			if (xhr.status !== 200 || ev.target == null || ev.target.response == null) {
@@ -131,7 +135,7 @@ export function uploadFile(file: File | Blob, options: {
 			}
 
 			const driveFile = JSON.parse(ev.target.response);
-			globalEvents.emit('driveFileCreated', driveFile);
+			if (account.id === $i?.id) globalEvents.emit('driveFileCreated', driveFile);
 			resolve(driveFile);
 		}) as (ev: ProgressEvent<EventTarget>) => void;
 

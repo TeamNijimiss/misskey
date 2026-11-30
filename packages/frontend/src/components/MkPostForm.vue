@@ -14,7 +14,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 	<header :class="$style.header">
 		<div :class="$style.headerLeft">
 			<button v-if="!fixed" :class="$style.cancel" class="_button" @click="cancel"><i class="ti ti-x"></i></button>
-			<button ref="accountMenuEl" v-click-anime v-tooltip="i18n.ts.switchAccount" :class="$style.account" class="_button" :disabled="draftProcessing" @click="openAccountMenu">
+			<button ref="accountMenuEl" v-click-anime v-tooltip="i18n.ts.switchAccount" :class="$style.account" class="_button" :disabled="draftProcessing || posting || uploader.uploading.value" @click="openAccountMenu">
 				<MkAvatar :user="postAccount ?? $i" :class="$style.avatar"/>
 			</button>
 			<button v-if="$i.policies.noteDraftLimit > 0" v-tooltip="(postAccount != null && postAccount.id !== $i.id) ? null : i18n.ts.draft" class="_button" :class="$style.draftButton" :disabled="draftProcessing || (postAccount != null && postAccount.id !== $i.id)" @click="showDraftMenu"><i class="ti ti-pencil-minus"></i></button>
@@ -95,7 +95,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 	<MkInfo v-if="files.length > 0 && instance.tosUrl" warn style="margin-top: 8px;" :rounded="false">
 		<Mfm :text="i18n.tsx._postForm.tosAndGuidelinesInfo({ tosUrl: instance.tosUrl, postingGuidelinesUrl: instance.postingGuidelinesUrl ?? '' })"/>
 	</MkInfo>
-	<XPostFormAttaches v-model="files" @detach="detachFile" @changeSensitive="updateFileSensitive" @changeAiGenerated="updateFileAiGenerated" @changeName="updateFileName"/>
+	<XPostFormAttaches v-model="files" :getAccount="getPostAccount" @detach="detachFile" @changeSensitive="updateFileSensitive" @changeAiGenerated="updateFileAiGenerated" @changeName="updateFileName"/>
 	<div v-if="uploader.items.value.length > 0" style="padding: 12px;">
 		<MkTip k="postFormUploader">
 			{{ i18n.ts._postForm.uploaderTip }}
@@ -153,6 +153,7 @@ import { Autocomplete } from '@/utility/autocomplete.js';
 import * as os from '@/os.js';
 import { misskeyApi } from '@/utility/misskey-api.js';
 import { chooseDriveFile } from '@/utility/drive.js';
+import type { UploadAccount } from '@/utility/drive.js';
 import { store } from '@/store.js';
 import MkInfo from '@/components/MkInfo.vue';
 import { i18n } from '@/i18n.js';
@@ -269,6 +270,7 @@ let hashtagAutocomplete: Autocomplete | null = null;
 
 const uploader = useUploader({
 	multiple: true,
+	getUploadAccount: getPostAccount,
 });
 
 onUnmounted(() => {
@@ -937,12 +939,12 @@ function onDrop(ev: DragEvent): void {
 	//#endregion
 }
 
-async function getPostAccountToken(): Promise<string | null> {
-	const accountId = postAccount.value?.id;
-	if (accountId == null) return $i.token;
+async function getPostAccount(): Promise<UploadAccount | null> {
+	const selected = postAccount.value;
+	if (selected == null) return $i;
 
-	const account = (await getAccounts()).find(x => x.host === host && x.id === accountId);
-	if (account?.token) return account.token;
+	const stored = (await getAccounts()).find(x => x.host === host && x.id === selected.id);
+	if (stored?.token) return { id: selected.id, policies: selected.policies, token: stored.token };
 
 	await os.alert({ type: 'error', text: 'cannot find the token of the selected account.' });
 	return null;
@@ -954,10 +956,10 @@ async function saveServerDraft(options: {
 	if (draftProcessing.value) return false;
 	draftProcessing.value = true;
 	try {
-		const token = await getPostAccountToken();
-		if (token == null) return false;
+		const account = await getPostAccount();
+		if (account == null) return false;
 		if (uploader.items.value.some(x => x.uploaded == null)) {
-			await uploadFiles();
+			await uploadFiles(account);
 			if (uploader.items.value.some(x => x.uploaded == null)) return false;
 		}
 
@@ -984,13 +986,13 @@ async function saveServerDraft(options: {
 		};
 
 		if (serverDraftId.value == null) {
-			const result = await os.apiWithDialog('notes/drafts/create', data, token);
+			const result = await os.apiWithDialog('notes/drafts/create', data, account.token);
 			serverDraftId.value = result.createdDraft.id;
 		} else {
 			const result = await os.apiWithDialog('notes/drafts/update', {
 				...data,
 				draftId: serverDraftId.value,
-			}, token);
+			}, account.token);
 			serverDraftId.value = result.updatedDraft.id;
 		}
 		return true;
@@ -1007,8 +1009,8 @@ function isAnnoying(text: string): boolean {
 		text.includes('$[position');
 }
 
-async function uploadFiles() {
-	await uploader.upload();
+async function uploadFiles(account: UploadAccount) {
+	await uploader.upload(account);
 
 	for (const uploadedItem of uploader.items.value.filter(x => x.uploaded != null)) {
 		files.value.push(uploadedItem.uploaded!);
@@ -1062,8 +1064,10 @@ async function post(ev?: PointerEvent) {
 		}
 	}
 
+	const account = await getPostAccount();
+	if (account == null) return;
 	if (uploader.items.value.some(x => x.uploaded == null)) {
-		await uploadFiles();
+		await uploadFiles(account);
 
 		// アップロード失敗したものがあったら中止
 		if (uploader.items.value.some(x => x.uploaded == null)) {
@@ -1119,14 +1123,13 @@ async function post(ev?: PointerEvent) {
 		}
 	}
 
-	const token = await getPostAccountToken();
-	if (token == null) return;
+	if (account.id !== (postAccount.value?.id ?? $i.id)) return;
 
 	const draftToDelete = serverDraftId.value;
 	saveFormState();
 	const submittedFormState = lastSavedFormState;
 	posting.value = true;
-	misskeyApi('notes/create', postData, token).then(() => {
+	misskeyApi('notes/create', postData, account.token).then(() => {
 		removeFormState(submittedFormState);
 		if (props.freezeAfterPosted) {
 			posted.value = true;
@@ -1188,7 +1191,7 @@ async function post(ev?: PointerEvent) {
 
 			if (draftToDelete != null) {
 				try {
-					await misskeyApi('notes/drafts/delete', { draftId: draftToDelete }, token);
+					await misskeyApi('notes/drafts/delete', { draftId: draftToDelete }, account.token);
 				} catch (err) {
 					console.error(err);
 				}
@@ -1377,7 +1380,7 @@ async function openAccountMenu(ev: PointerEvent) {
 		localOnly: true,
 		active: postAccount.value != null ? postAccount.value.id : $i.id,
 		onChoose: (account) => {
-			if (draftProcessing.value || posting.value) return;
+			if (draftProcessing.value || posting.value || uploader.uploading.value) return;
 			if (account.id !== (postAccount.value?.id ?? $i.id)) {
 				serverDraftId.value = null;
 			}
