@@ -105,16 +105,20 @@ export async function mainBoot() {
 		if ($i.policies.required2fa && !$i.twoFactorEnabled) {
 			const auth = await authenticateDialog();
 			if (!auth.canceled) {
-				const twoFactorData = await apiWithDialog('i/2fa/register', {
-					password: auth.result.password,
-					token: auth.result.token,
-				});
+				try {
+					const twoFactorData = await apiWithDialog('i/2fa/register', {
+						password: auth.result.password,
+						token: auth.result.token,
+					});
 
-				const { dispose } = await popupAsyncWithDialog(import('@/pages/settings/2fa.qrdialog.vue').then(x => x.default), {
-					twoFactorData,
-				}, {
-					closed: () => dispose(),
-				});
+					const { dispose } = await popupAsyncWithDialog(import('@/pages/settings/2fa.qrdialog.vue').then(x => x.default), {
+						twoFactorData,
+					}, {
+						closed: () => dispose(),
+					});
+				} catch {
+					// 登録エラーはダイアログで通知されるので、通常の起動処理を続ける。
+				}
 			}
 		}
 

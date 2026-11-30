@@ -547,8 +547,9 @@ export function authenticateDialog(): Promise<{
 	return new Promise((resolve) => {
 		popup(defineAsyncComponent(() => import('@/components/MkPasswordDialog.vue')), {}, {
 			done: result => {
-				resolve(result ? { canceled: false, result } : { canceled: true, result: undefined });
+				resolve({ canceled: false, result });
 			},
+			cancelled: () => resolve({ canceled: true, result: undefined }),
 		}, 'closed');
 	});
 }
