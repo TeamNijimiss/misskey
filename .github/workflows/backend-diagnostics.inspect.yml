@@ -6,6 +6,7 @@ on:
     branches:
       - master
       - develop
+      - nijimiss
     paths:
       - packages/backend/**
       - packages/misskey-js/**

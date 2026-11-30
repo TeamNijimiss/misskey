@@ -8,6 +8,7 @@ on:
       - beta
       - io
       - host
+      - nijimiss
   pull_request:
 
 permissions:
@@ -18,7 +19,7 @@ permissions:
 jobs:
   docker:
     runs-on: ubuntu-latest
-    if: github.repository == 'MisskeyIO/misskey'
+    if: github.repository == 'MisskeyIO/misskey' || (github.base_ref || github.ref_name) == 'nijimiss'
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
@@ -67,7 +68,7 @@ jobs:
           context: .
           push: false
           provenance: false
-          cache-from: type=registry,ref=ghcr.io/misskeyio/misskey:buildcache-${{ env.BRANCH_NAME }}
+          cache-from: type=registry,ref=ghcr.io/${{ env.BRANCH_NAME == 'nijimiss' && 'teamnijimiss' || 'misskeyio' }}/misskey:buildcache-${{ env.BRANCH_NAME }}
       - name: Remove docker build cache
         shell: bash
         run: |

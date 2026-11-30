@@ -11,6 +11,7 @@ on:
       - beta
       - io
       - host
+      - nijimiss
     paths:
       - packages/misskey-js/**
       - pnpm-lock.yaml

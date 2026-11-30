@@ -8,6 +8,7 @@ on:
       - beta
       - io
       - host
+      - nijimiss
     paths:
       - packages/backend/**
       - packages/frontend/**

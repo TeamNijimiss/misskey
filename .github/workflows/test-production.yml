@@ -8,6 +8,7 @@ on:
       - beta
       - io
       - host
+      - nijimiss
   pull_request:
   workflow_dispatch:
 
