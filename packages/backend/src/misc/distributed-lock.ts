@@ -5,6 +5,8 @@
 
 import * as Redis from 'ioredis';
 
+export class DistributedLockBusyError extends Error {}
+
 export async function acquireDistributedLock(
 	redis: Redis.Redis,
 	name: string,
@@ -31,7 +33,7 @@ export async function acquireDistributedLock(
 		retries++;
 	}
 
-	throw new Error(`Failed to acquire lock ${name}`);
+	throw new DistributedLockBusyError(`Failed to acquire lock ${name}`);
 }
 
 export function acquireApObjectLock(

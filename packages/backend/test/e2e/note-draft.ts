@@ -8,6 +8,13 @@ process.env.NODE_ENV = 'test';
 import * as assert from 'node:assert';
 import { setTimeout } from 'node:timers/promises';
 import { afterAll, beforeAll, describe, test } from 'vitest';
+import type { DataSource } from 'typeorm';
+import { DI } from '@/di-symbols.js';
+import { IdService } from '@/core/IdService.js';
+import { QueueService } from '@/core/QueueService.js';
+import { acquireDistributedLock } from '@/misc/distributed-lock.js';
+import { MiScheduledNote } from '@/models/ScheduledNote.js';
+import { MiScheduledNoteMigration } from '@/models/ScheduledNoteMigration.js';
 import type { INestApplicationContext } from '@nestjs/common';
 import type * as misskey from 'misskey-js';
 import { api, castAsError, sendEnvUpdateRequest, signup, startJobQueue } from '../utils.js';
@@ -154,6 +161,51 @@ describe('NoteDraft', () => {
 		assert.ok(scheduled);
 		assert.strictEqual(scheduled.reactionAcceptance, 'likeOnly');
 		assert.strictEqual(scheduled.poll?.expiredAfter, expiredAfter);
+	});
+
+	test('旧ワーカーが処理中なら予約とジョブを残し、取消成功を返さない', async () => {
+		const id = queue.get(IdService).gen();
+		const scheduledAt = new Date(Date.now() + 300_000);
+		const legacy = queue.get<DataSource>(DI.db).getRepository(MiScheduledNote);
+		const queues = queue.get(QueueService);
+		await legacy.insert({ id, userId: alice.id, scheduledAt, draft: { text: '旧予約' } });
+		await queues.createScheduledNoteJob(id, scheduledAt);
+		const jobId = `scheduledNote-${id}`;
+		const release = await acquireDistributedLock(queue.get(DI.redisForTimelines), `note:scheduled:${id}`, 30_000, 1, 100);
+		try {
+			const busy = await api('notes/scheduled/cancel', { draftId: id }, alice);
+			assert.strictEqual(castAsError(busy.body ?? {}).error.code, 'NO_SUCH_DRAFT');
+			assert.ok(await legacy.existsBy({ id }));
+			assert.strictEqual(await queues.systemQueue.getJobState(jobId), 'delayed');
+		} finally {
+			await release();
+		}
+
+		const cancel = await api('notes/scheduled/cancel', { draftId: id }, alice);
+		assert.strictEqual(cancel.status, 204);
+		assert.strictEqual(await legacy.existsBy({ id }), false);
+		assert.strictEqual(await queues.systemQueue.getJobState(jobId), 'unknown');
+	});
+
+	test('移行済み予約は旧取消で変更されず、本人が現行APIで解除できる', async () => {
+		const scheduledAt = Date.now() + 300_000;
+		const res = await api('notes/drafts/create', { text: '移行済みの予約', scheduledAt, isActuallyScheduled: true }, alice);
+		assert.strictEqual(res.status, 200);
+		const id = res.body.createdDraft.id;
+		const db = queue.get<DataSource>(DI.db);
+		const legacy = db.getRepository(MiScheduledNote);
+		await legacy.insert({ id, userId: alice.id, scheduledAt: new Date(scheduledAt), draft: { text: '移行元' } });
+		await db.getRepository(MiScheduledNoteMigration).insert({ noteScheduledId: id, wasActive: true });
+
+		const oldCancel = await api('notes/scheduled/cancel', { draftId: id }, alice);
+		assert.strictEqual(castAsError(oldCancel.body ?? {}).error.code, 'NO_SUCH_DRAFT');
+		assert.ok(await legacy.existsBy({ id }));
+		const active = await api('notes/drafts/list', { scheduled: true }, alice);
+		assert.ok(active.body.some(item => item.id === id));
+
+		const cancel = await api('notes/drafts/update', { draftId: id, isActuallyScheduled: false, scheduledAt: null }, alice);
+		assert.strictEqual(cancel.status, 200);
+		assert.strictEqual(cancel.body.updatedDraft.isActuallyScheduled, false);
 	});
 
 	test('Redisの記録に頼らず同じ予約を一件だけ保存する', async () => {

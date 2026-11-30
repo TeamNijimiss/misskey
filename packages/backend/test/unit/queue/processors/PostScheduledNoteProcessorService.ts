@@ -343,12 +343,24 @@ describe('旧予約との分離', () => {
 				.mockReturnValueOnce(remove),
 		};
 		const queueService = { systemQueue: { remove: vi.fn(async (_jobId: string) => 1) } };
-		const endpoint = new ScheduledNoteCancelEndpoint(repository as never, queueService as never);
+		const redis = { set: vi.fn(async () => 'OK' as string | null), get: vi.fn(async () => null) };
+		const endpoint = new ScheduledNoteCancelEndpoint(repository as never, queueService as never, redis as never);
 
 		await endpoint.exec({ draftId: draft.id }, { id: 'user-id' } as never, null);
 
 		expect(select.andWhere).toHaveBeenCalledWith(LEGACY_SCHEDULED_NOTE_NOT_MIGRATED_SQL);
 		expect(remove.andWhere).toHaveBeenCalledWith(expect.stringContaining('note_scheduled_migration'));
 		expect(queueService.systemQueue.remove).toHaveBeenCalledWith(`scheduledNote-${draft.id}`);
+		expect(redis.set).toHaveBeenCalledWith(`lock:note:scheduled:${draft.id}`, expect.any(String), 'PX', 30_000, 'NX');
+
+		repository.createQueryBuilder.mockReturnValueOnce(select);
+		redis.set.mockResolvedValueOnce(null);
+		await expect(endpoint.exec({ draftId: draft.id }, { id: 'user-id' } as never, null)).rejects.toMatchObject({ code: 'NO_SUCH_DRAFT' });
+		expect(queueService.systemQueue.remove).toHaveBeenCalledTimes(1);
+
+		repository.createQueryBuilder.mockReturnValueOnce(select);
+		queueService.systemQueue.remove.mockResolvedValueOnce(0);
+		await expect(endpoint.exec({ draftId: draft.id }, { id: 'user-id' } as never, null)).rejects.toMatchObject({ code: 'NO_SUCH_DRAFT' });
+		expect(remove.execute).toHaveBeenCalledTimes(1);
 	});
 });
