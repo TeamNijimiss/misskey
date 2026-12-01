@@ -14,6 +14,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 <script lang="ts">
 interface Props {
 	readonly minScale?: number;
+	readonly uniform?: boolean;
 }
 
 const contentSymbol = Symbol();
@@ -26,9 +27,10 @@ const observer = new ResizeObserver((entries) => {
 		const content = ((entry.target as any)[contentSymbol] ? entry.target : entry.target.firstElementChild) as HTMLSpanElement;
 		const props: Required<Props> = (content as any)[contentSymbol];
 		const container = content.parentElement as HTMLSpanElement;
-		const contentWidth = content.getBoundingClientRect().width;
-		const containerWidth = container.getBoundingClientRect().width;
-		results.push({ container, transform: `scaleX(${Math.max(props.minScale, Math.min(1, containerWidth / contentWidth))})` });
+		const contentWidth = content.offsetWidth;
+		const containerWidth = container.offsetWidth;
+		const scale = contentWidth > 0 ? Math.max(props.minScale, Math.min(1, containerWidth / contentWidth)) : 1;
+		results.push({ container, transform: props.uniform ? `scale(${scale})` : `scaleX(${scale})` });
 	}
 	for (const result of results) {
 		result.container.style.transform = result.transform;
@@ -41,6 +43,7 @@ import { onBeforeUnmount, useTemplateRef, watch } from 'vue';
 
 const props = withDefaults(defineProps<Props>(), {
 	minScale: 0,
+	uniform: false,
 });
 
 const content = useTemplateRef('content');

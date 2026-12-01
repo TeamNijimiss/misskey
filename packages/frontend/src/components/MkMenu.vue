@@ -118,7 +118,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 				<MkSwitchButton v-else :class="$style.switchButton" :checked="item.ref" :disabled="item.disabled" @toggle="switchItem(item)"/>
 				<div :class="$style.item_content">
 					<div :class="[$style.item_content_text, { [$style.switchText]: !item.icon }]">
-						<div :class="$style.item_content_text_title">{{ item.text }}</div>
+						<div :class="$style.item_content_text_title"><MkCondensedLine uniform>{{ item.text }}</MkCondensedLine></div>
 						<div v-if="item.caption" :class="$style.item_content_text_caption">{{ item.caption }}</div>
 					</div>
 					<MkSwitchButton v-if="item.icon" :class="[$style.switchButton, $style.caret]" :checked="item.ref" :disabled="item.disabled" @toggle="switchItem(item)"/>
@@ -575,7 +575,7 @@ function guardMouseMove(ev: MouseEvent) {
 
 	&:not(.asDrawer):not(.widthSpecified) {
 		> .menu {
-			max-width: 400px;
+			max-width: min(400px, 100vw);
 		}
 	}
 
@@ -652,6 +652,13 @@ function guardMouseMove(ev: MouseEvent) {
 	text-overflow: ellipsis;
 	text-decoration: none !important;
 	color: var(--menuFg, var(--MI_THEME-fg));
+
+	&[role="menuitemcheckbox"] {
+		.item_content,
+		.item_content_text {
+			min-width: 0;
+		}
+	}
 
 	&::before {
 		content: "";
