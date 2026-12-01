@@ -124,8 +124,11 @@ async function authorizePlugin(plugin: Plugin): Promise<boolean> {
 				information: i18n.ts.pluginTokenRequestedDescription,
 				initialName: plugin.name,
 				initialPermissions: plugin.permissions,
+				submit: selection => {
+					resolve(selection);
+					return true;
+				},
 			}, {
-				done: resolve,
 				closed: () => {
 					resolve(null);
 					dispose();

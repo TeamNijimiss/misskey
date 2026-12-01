@@ -16,6 +16,7 @@ import { UserSearchService } from '@/core/UserSearchService.js';
 import { WebhookTestService } from '@/core/WebhookTestService.js';
 import { FlashService } from '@/core/FlashService.js';
 import { ChannelMutingService } from '@/core/ChannelMutingService.js';
+import { AccessTokenService } from './AccessTokenService.js';
 import { AccountMoveService } from './AccountMoveService.js';
 import { AccountUpdateService } from './AccountUpdateService.js';
 import { AiService } from './AiService.js';
@@ -163,6 +164,7 @@ const $LoggerService: Provider = { provide: 'LoggerService', useExisting: Logger
 const $TelemetryService: Provider = { provide: 'TelemetryService', useExisting: TelemetryService };
 const $AbuseReportService: Provider = { provide: 'AbuseReportService', useExisting: AbuseReportService };
 const $AbuseReportNotificationService: Provider = { provide: 'AbuseReportNotificationService', useExisting: AbuseReportNotificationService };
+const $AccessTokenService: Provider = { provide: 'AccessTokenService', useExisting: AccessTokenService };
 const $AccountMoveService: Provider = { provide: 'AccountMoveService', useExisting: AccountMoveService };
 const $AccountUpdateService: Provider = { provide: 'AccountUpdateService', useExisting: AccountUpdateService };
 const $AiService: Provider = { provide: 'AiService', useExisting: AiService };
@@ -318,6 +320,7 @@ const $ApQuestionService: Provider = { provide: 'ApQuestionService', useExisting
 		LoggerService,
 		AbuseReportService,
 		AbuseReportNotificationService,
+		AccessTokenService,
 		AccountMoveService,
 		AccountUpdateService,
 		AiService,
@@ -470,6 +473,7 @@ const $ApQuestionService: Provider = { provide: 'ApQuestionService', useExisting
 		$LoggerService,
 		$AbuseReportService,
 		$AbuseReportNotificationService,
+		$AccessTokenService,
 		$AccountMoveService,
 		$AccountUpdateService,
 		$AiService,
@@ -622,6 +626,7 @@ const $ApQuestionService: Provider = { provide: 'ApQuestionService', useExisting
 		LoggerService,
 		AbuseReportService,
 		AbuseReportNotificationService,
+		AccessTokenService,
 		AccountMoveService,
 		AccountUpdateService,
 		AiService,
@@ -773,6 +778,7 @@ const $ApQuestionService: Provider = { provide: 'ApQuestionService', useExisting
 		$LoggerService,
 		$AbuseReportService,
 		$AbuseReportNotificationService,
+		$AccessTokenService,
 		$AccountMoveService,
 		$AccountUpdateService,
 		$AiService,

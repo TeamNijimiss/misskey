@@ -69,7 +69,6 @@ import { definePage } from '@/page.js';
 import { i18n } from '@/i18n.js';
 import MkFeatureBanner from '@/components/MkFeatureBanner.vue';
 import * as os from '@/os.js';
-import { misskeyApi } from '@/utility/misskey-api.js';
 import MkButton from '@/components/MkButton.vue';
 import MkFolder from '@/components/MkFolder.vue';
 import { Paginator } from '@/utility/paginator.js';
@@ -82,21 +81,28 @@ const paginator = markRaw(new Paginator('i/webhooks/list', {
 }));
 
 async function generateToken() {
-	const { dispose } = await os.popupAsyncWithDialog(import('@/components/MkTokenGenerateWindow.vue').then(x => x.default), {}, {
-		done: async result => {
-			const { name, permissions } = result;
-			const { token } = await misskeyApi('miauth/gen-token', {
+	const { dispose } = await os.popupAsyncWithDialog(import('@/components/MkTokenGenerateWindow.vue').then(x => x.default), {
+		submit: async ({ name, permissions }) => {
+			const result = await os.apiWithDialog('miauth/gen-token', {
 				session: null,
-				name: name,
+				name,
 				permission: permissions,
-			});
+			}, undefined, {
+				'eb37e2f9-5475-46c3-805a-803805e81d3f': {
+					title: i18n.ts.youCannotCreateAnymore,
+					text: i18n.ts.accessTokenLimitExceededDescription,
+				},
+			}).catch(() => null); // 発行エラーは apiWithDialog が表示する。
+			if (result == null) return false;
 
 			os.alert({
 				type: 'success',
 				title: i18n.ts.accessToken,
-				text: token,
+				text: result.token,
 			});
+			return true;
 		},
+	}, {
 		closed: () => dispose(),
 	});
 }

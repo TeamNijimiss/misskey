@@ -27,7 +27,7 @@ import type { Config } from '@/config.js';
 import { DI } from '@/di-symbols.js';
 import { bindThis } from '@/decorators.js';
 import type { AccessTokensRepository, IndieAuthClientsRepository, UserProfilesRepository, UsersRepository } from '@/models/_.js';
-import { IdService } from '@/core/IdService.js';
+import { AccessTokenService } from '@/core/AccessTokenService.js';
 import { CacheService } from '@/core/CacheService.js';
 import type { MiLocalUser } from '@/models/User.js';
 import { LoggerService } from '@/core/LoggerService.js';
@@ -411,7 +411,7 @@ export class OAuth2ProviderService {
 		private accessTokensRepository: AccessTokensRepository,
 		@Inject(DI.usersRepository)
 		private usersRepository: UsersRepository,
-		private idService: IdService,
+		private accessTokenService: AccessTokenService,
 		private httpRequestService: HttpRequestService,
 		private cacheService: CacheService,
 		private htmlTemplateService: HtmlTemplateService,
@@ -779,18 +779,13 @@ export class OAuth2ProviderService {
 				}
 
 				const accessToken = secureRndstr(128);
-				const now = new Date();
-
-				// NOTE: we don't have a setup for automatic token expiration
-				await this.accessTokensRepository.insert({
-					id: this.idService.gen(now.getTime()),
-					lastUsedAt: now,
-					userId: granted.userId,
+				const issued = await this.accessTokenService.issue(granted.userId, {
 					token: accessToken,
 					hash: accessToken,
 					name: granted.clientId,
 					permission: granted.scopes,
 				});
+				if (!issued) throw new InvalidGrantError('Too many access tokens');
 
 				// トークンを共有してから失効を確認し、並行した再利用を取りこぼさない。
 				granted.grantedToken = accessToken;

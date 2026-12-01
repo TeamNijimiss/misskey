@@ -4,8 +4,7 @@
  */
 
 import { test, expect } from './fixtures.js';
-import { api } from './shared.js';
-import { BASE_URL, registerUser, resetState, signIn } from './utils.js';
+import { signInAtTokenLimit } from './utils.js';
 import type { Page } from 'playwright';
 
 const name = 'Authorization test plugin';
@@ -17,21 +16,6 @@ const code = `/// @0.12.0
 	permissions: ["read:account"]
 }
 Mk:save("started", true)`;
-
-async function signInAtTokenLimit(page: Page) {
-	await resetState();
-	const account = await registerUser('admin', 'pass', true);
-	await api(BASE_URL, 'i/registry/set', { i: account.token, scope: ['client', 'base'], key: 'accountSetupWizard', value: -1 });
-	const { policies } = await api(BASE_URL, 'i', { i: account.token });
-	let token: string;
-	for (let i = 0; i < policies.accessTokenLimit; i++) {
-		({ token } = await api(BASE_URL, 'miauth/gen-token', { i: account.token, session: null, name: 'test', permission: [] }));
-	}
-	await page.addInitScript(() => localStorage.setItem('lang', 'en-US'));
-	await signIn(page, 'admin', 'pass');
-	await expect(page.getByTestId('open-post-form')).toBeVisible();
-	return () => api(BASE_URL, 'i/revoke-token', { i: account.token, token });
-}
 
 async function confirmAtLimit(page: Page) {
 	const response = page.waitForResponse('**/api/miauth/gen-token');

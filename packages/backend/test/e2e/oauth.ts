@@ -11,6 +11,7 @@
 process.env.NODE_ENV = 'test';
 
 import * as assert from 'assert';
+import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, beforeEach, describe, test } from 'vitest';
 import {
 	AuthorizationCode,
@@ -22,7 +23,7 @@ import {
 import pkceChallenge from 'pkce-challenge';
 import * as htmlParser from 'node-html-parser';
 import Fastify, { type FastifyInstance, type FastifyReply } from 'fastify';
-import { api, port, sendEnvUpdateRequest, signup } from '../utils.js';
+import { api, port, role, sendEnvUpdateRequest, signup, successfulApiCall } from '../utils.js';
 import type * as misskey from 'misskey-js';
 
 const host = `http://127.0.0.1:${port}`;
@@ -147,11 +148,12 @@ function assertIndirectError(response: Response, error: string): void {
 	assert.ok(location.searchParams.has('state'));
 }
 
-async function assertDirectError(response: Response, status: number, error: string): Promise<void> {
+async function assertDirectError(response: Response, status: number, error: string, description?: string): Promise<void> {
 	assert.strictEqual(response.status, status);
 
-	const data = await response.json() as any;
+	const data = await response.json() as { error: string; error_description?: string };
 	assert.strictEqual(data.error, error);
+	if (description !== undefined) assert.strictEqual(data.error_description, description);
 }
 
 describe('OAuth', () => {
@@ -186,6 +188,107 @@ describe('OAuth', () => {
 
 	afterAll(async () => {
 		await fastify.close();
+	});
+
+	describe('アクセストークンの発行上限', () => {
+		async function userWithLimit(limit: number) {
+			const user = await signup();
+			const assigned = await role(alice, { policies: { accessTokenLimit: { useDefault: false, priority: 1, value: limit } } });
+			await successfulApiCall({ endpoint: 'admin/roles/assign', parameters: { userId: user.id, roleId: assigned.id }, user: alice });
+			return user;
+		}
+
+		async function legacySession(user: misskey.entities.SignupResponse, appSecret?: string) {
+			if (!appSecret) {
+				const app = await successfulApiCall({
+					endpoint: 'app/create', parameters: { name: 'test app', description: '', permission: ['read:account'] }, user,
+				});
+				assert.ok(app.secret);
+				appSecret = app.secret;
+			}
+			const { token } = await successfulApiCall({ endpoint: 'auth/session/generate', parameters: { appSecret }, user });
+			return { appSecret, token };
+		}
+
+		async function oauthExchange(user: misskey.entities.SignupResponse) {
+			const { code_challenge, code_verifier } = await pkceChallenge(128);
+			const { code } = await fetchAuthorizationCode(user, 'read:account', code_challenge);
+			return () => fetch(new URL('/oauth/token', host), {
+				method: 'POST',
+				body: new URLSearchParams({ grant_type: 'authorization_code', client_id: clientConfig.client.id, redirect_uri, code, code_verifier }),
+			});
+		}
+
+		test('既定の10枠を共有し、上限での拒否と失効後の再発行ができる', async () => {
+			const user = await signup();
+			for (let i = 0; i < 9; i++) {
+				await successfulApiCall({ endpoint: 'miauth/gen-token', parameters: { session: randomUUID(), permission: [] }, user });
+			}
+			const exchange = await oauthExchange(user);
+			const granted = await exchange();
+			assert.strictEqual(granted.status, 200);
+			const { access_token } = await granted.json() as { access_token: string };
+
+			for (const session of [null, randomUUID()]) {
+				const res = await api('miauth/gen-token', { session, permission: [] }, user);
+				assert.strictEqual(res.status, 400);
+				assert.partialDeepStrictEqual(res.body, { error: { code: 'TOO_MANY_ACCESS_TOKENS' } });
+			}
+			const denied = await oauthExchange(user);
+			await assertDirectError(await denied(), 400, 'invalid_grant', 'Too many access tokens');
+			assert.strictEqual((await api('i/apps', {}, user)).body.length, 10);
+
+			await successfulApiCall({ endpoint: 'i/revoke-token', parameters: { token: access_token }, user });
+			await successfulApiCall({ endpoint: 'miauth/gen-token', parameters: { session: null, permission: [] }, user });
+			assert.strictEqual((await api('i/apps', {}, user)).body.length, 10);
+		});
+
+		test('同じ旧アプリを同時に認可しても1件だけ発行し、上限でも同じトークンを返す', async () => {
+			const user = await userWithLimit(1);
+			const first = await legacySession(user);
+			const second = await legacySession(user, first.appSecret);
+			const accept = (token: string) => api('auth/accept', { token }, user);
+			const accepted = await Promise.all([accept(first.token), accept(second.token)]);
+			assert.deepStrictEqual(accepted.map(r => r.status), [204, 204]);
+
+			const initial = await successfulApiCall({ endpoint: 'auth/session/userkey', parameters: first, user });
+			const existing = await successfulApiCall({ endpoint: 'auth/session/userkey', parameters: second, user });
+			assert.strictEqual(existing.accessToken, initial.accessToken);
+			const third = await legacySession(user, first.appSecret);
+			assert.strictEqual((await accept(third.token)).status, 204);
+			const reused = await successfulApiCall({ endpoint: 'auth/session/userkey', parameters: third, user });
+			assert.strictEqual(reused.accessToken, initial.accessToken);
+			assert.strictEqual((await api('i/apps', {}, user)).body.length, 1);
+
+			const other = await legacySession(user);
+			const denied = await accept(other.token);
+			assert.strictEqual(denied.status, 400);
+			assert.partialDeepStrictEqual(denied.body, { error: { code: 'TOO_MANY_ACCESS_TOKENS' } });
+			const pending = await api('auth/session/userkey', other, user);
+			assert.strictEqual(pending.status, 400);
+			assert.partialDeepStrictEqual(pending.body, { error: { code: 'PENDING_SESSION' } });
+			await successfulApiCall({ endpoint: 'i/revoke-token', parameters: { token: initial.accessToken }, user });
+			assert.strictEqual((await accept(other.token)).status, 204);
+		});
+
+		test('残り1枠の同時発行では経路をまたいでも1件だけ成功する', async () => {
+			const user = await userWithLimit(1);
+			const legacy = await legacySession(user);
+			const exchange = await oauthExchange(user);
+			const results = await Promise.all([
+				api('miauth/gen-token', { session: null, permission: [] }, user),
+				api('miauth/gen-token', { session: randomUUID(), permission: [] }, user),
+				api('auth/accept', { token: legacy.token }, user),
+				exchange(),
+			]);
+			assert.strictEqual(results.filter(r => r.status < 300).length, 1);
+			assert.strictEqual((await api('i/apps', {}, user)).body.length, 1);
+			for (const result of results) {
+				if (result.status < 300) continue;
+				if (result instanceof Response) await assertDirectError(result, 400, 'invalid_grant', 'Too many access tokens');
+				else assert.partialDeepStrictEqual(result.body, { error: { code: 'TOO_MANY_ACCESS_TOKENS' } });
+			}
+		});
 	});
 
 	test('Full flow', async () => {

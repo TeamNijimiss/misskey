@@ -2916,6 +2916,10 @@ export interface Locale extends ILocale {
      */
     "generateAccessToken": string;
     /**
+     * アクセストークンの発行上限に達しました。「アクセストークンの管理」で不要なトークンを取り消してから、もう一度お試しください。
+     */
+    "accessTokenLimitExceededDescription": string;
+    /**
      * 権限
      */
     "permission": string;
