@@ -13,7 +13,7 @@ export const meta = {
 	tags: ['pages'],
 
 	requireCredential: true,
-	requireRolePolicy: 'canUpdateContent',
+	requiredRolePolicy: 'canUpdateContent',
 
 	prohibitMoved: true,
 
@@ -54,6 +54,9 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 		super(meta, paramDef, async (ps, me) => {
 			const page = await this.pagesRepository.findOneBy({ id: ps.pageId });
 			if (page == null) {
+				throw new ApiError(meta.errors.noSuchPage);
+			}
+			if (page.visibility === 'private' && page.userId !== me.id) {
 				throw new ApiError(meta.errors.noSuchPage);
 			}
 

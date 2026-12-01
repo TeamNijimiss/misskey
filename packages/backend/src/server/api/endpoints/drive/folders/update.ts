@@ -15,7 +15,7 @@ export const meta = {
 	tags: ['drive'],
 
 	requireCredential: true,
-	requireRolePolicy: 'canUpdateContent',
+	requiredRolePolicy: 'canUpdateContent',
 
 	kind: 'write:drive',
 
@@ -100,7 +100,7 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 						}
 
 						const children = await this.driveFoldersRepository.find({
-							select: ['id'],
+							select: { id: true },
 							where: {
 								parentId: ancestorId,
 								userId: me.id,
@@ -125,7 +125,7 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 			}
 
 			// Update
-			this.driveFoldersRepository.update(folder.id, {
+			await this.driveFoldersRepository.update(folder.id, {
 				name: folder.name,
 				parentId: folder.parentId,
 			});

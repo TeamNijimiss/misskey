@@ -14,31 +14,48 @@ SPDX-License-Identifier: AGPL-3.0-only
 			<div v-if="matchedDecorations.length > 0" v-panel :class="$style.current" class="_gaps_s">
 				<div>{{ i18n.ts.inUse }}</div>
 
-				<div :class="$style.decorations">
-					<XDecoration
-						v-for="(decoration, i) in matchedDecorations"
-						:key="decoration.id"
-						:decoration="decoration"
-						:angle="decoration.angle"
-						:flipH="decoration.flipH"
-						:offsetX="decoration.offsetX"
-						:offsetY="decoration.offsetY"
-						:active="true"
-						@click="openDecoration(decoration, i)"
-					/>
-				</div>
+				<Sortable
+					v-model="matchedDecorations"
+					tag="div"
+					:class="$style.decorations"
+					itemKey="itemKey"
+					:animation="150"
+					:handle="'.' + $style.dragHandle"
+					@change="() => void saveCurrentDecorationOrder()"
+					@start="(e: { item: HTMLElement }) => e.item.classList.add('active')"
+					@end="(e: { item: HTMLElement }) => e.item.classList.remove('active')"
+				>
+					<template #item="{ element, index }">
+						<div :class="$style.decorationItem">
+							<button class="_button" :class="$style.dragHandle" :title="i18n.ts.rearrange" tabindex="-1">
+								<i class="ti ti-grip-vertical"></i>
+							</button>
+							<XDecoration
+								:decoration="element"
+								:angle="element.angle"
+								:flipH="element.flipH"
+								:offsetX="element.offsetX"
+								:offsetY="element.offsetY"
+								:active="true"
+								@click="openDecoration(element, index)"
+							/>
+						</div>
+					</template>
+				</Sortable>
 
 				<MkButton danger @click="detachAllDecorations">{{ i18n.ts.detachAll }}</MkButton>
 			</div>
-
-			<div :class="$style.decorations">
-				<XDecoration
-					v-for="avatarDecoration in avatarDecorations"
-					:key="avatarDecoration.id"
-					:decoration="avatarDecoration"
-					@click="openDecoration(avatarDecoration)"
-				/>
-			</div>
+			<MkFoldableSection v-for="category in Object.keys(groupedDecorations)" :key="category" :expanded="true">
+				<template #header>{{ category || i18n.ts.other }}</template>
+				<div :class="$style.decorations">
+					<XDecoration
+						v-for="avatarDecoration in groupedDecorations[category]"
+						:key="avatarDecoration.id"
+						:decoration="avatarDecoration"
+						@click="openDecoration(avatarDecoration)"
+					/>
+				</div>
+			</MkFoldableSection>
 		</div>
 		<div v-else>
 			<MkLoading/>
@@ -51,38 +68,89 @@ SPDX-License-Identifier: AGPL-3.0-only
 import { computed, defineAsyncComponent, ref } from 'vue';
 import * as Misskey from 'misskey-js';
 import XDecoration from './avatar-decoration.decoration.vue';
+import XDialog from './avatar-decoration.dialog.vue';
 import MkButton from '@/components/MkButton.vue';
+import MkFoldableSection from '@/components/MkFoldableSection.vue';
 import * as os from '@/os.js';
 import { misskeyApi } from '@/utility/misskey-api.js';
 import { i18n } from '@/i18n.js';
 import { ensureSignin } from '@/i.js';
 import MkInfo from '@/components/MkInfo.vue';
 import { definePage } from '@/page.js';
+import { groupAvatarDecorations } from '@/utility/group-avatar-decorations.js';
+
+const Sortable = defineAsyncComponent(() => import('vuedraggable').then(x => x.default));
 
 const $i = ensureSignin();
 
 const loading = ref(true);
 const avatarDecorations = ref<Misskey.entities.GetAvatarDecorationsResponse>([]);
+const groupedDecorations = computed(() => groupAvatarDecorations(avatarDecorations.value));
+type UserDecoration = Misskey.entities.UserDetailed['avatarDecorations'][number];
+const matchedDecorations = ref<Array<UserDecoration & {
+	name: string;
+	roleIdsThatCanBeUsedThisDecoration: string[];
+	itemKey: string;
+}>>([]);
 
-const matchedDecorations = computed(() => {
-	if (loading.value) return [];
-
-	return $i.avatarDecorations.map(userDecoration => {
-		const decoration = avatarDecorations.value.find(d => d.id === userDecoration.id);
-		return {
-			...userDecoration,
-			...decoration,
-		};
-	}).filter(d => d.url); // URLが存在するもののみ
-});
+const decorationMap = computed(() => new Map(avatarDecorations.value.map(decoration => [decoration.id, decoration])));
 
 misskeyApi('get-avatar-decorations').then(_avatarDecorations => {
 	avatarDecorations.value = _avatarDecorations;
+	syncMatchedDecorations();
 	loading.value = false;
 });
 
-function openDecoration(avatarDecoration, index?: number) {
-	os.popup(defineAsyncComponent(() => import('./avatar-decoration.dialog.vue')), {
+function syncMatchedDecorations() {
+	if (loading.value && avatarDecorations.value.length === 0) return;
+
+	matchedDecorations.value = $i.avatarDecorations.map(userDecoration => {
+		const decoration = decorationMap.value.get(userDecoration.id);
+		const url = userDecoration.url.length > 0 ? userDecoration.url : (decoration?.url ?? '');
+		return {
+			...userDecoration,
+			name: decoration?.name ?? '?',
+			roleIdsThatCanBeUsedThisDecoration: decoration?.roleIdsThatCanBeUsedThisDecoration ?? [],
+			url,
+			itemKey: Math.random().toString(36).slice(2),
+		};
+	}).filter(d => d.url); // URLが存在するもののみ
+}
+
+function normalizeDecoration(decoration: UserDecoration) {
+	return {
+		id: decoration.id,
+		angle: decoration.angle ?? 0,
+		flipH: decoration.flipH ?? false,
+		url: decoration.url ?? '',
+		offsetX: decoration.offsetX ?? 0,
+		offsetY: decoration.offsetY ?? 0,
+	};
+}
+
+async function updateAvatarDecorations(update: UserDecoration[]) {
+	const normalized = update.map(normalizeDecoration);
+	try {
+		await os.apiWithDialog('i/update', {
+			avatarDecorations: normalized,
+		});
+		$i.avatarDecorations = normalized;
+	} finally {
+		syncMatchedDecorations();
+	}
+}
+
+async function saveCurrentDecorationOrder() {
+	await updateAvatarDecorations(matchedDecorations.value);
+}
+
+async function openDecoration(avatarDecoration: {
+	id: string;
+	url: string;
+	name: string;
+	roleIdsThatCanBeUsedThisDecoration: string[];
+}, index?: number) {
+	const { dispose } = os.popup(XDialog, {
 		decoration: avatarDecoration,
 		usingIndex: index ?? null,
 	}, {
@@ -96,10 +164,7 @@ function openDecoration(avatarDecoration, index?: number) {
 				offsetY: payload.offsetY,
 			};
 			const update = [...$i.avatarDecorations, decoration];
-			await os.apiWithDialog('i/update', {
-				avatarDecorations: update,
-			});
-			$i.avatarDecorations = update;
+			await updateAvatarDecorations(update);
 		},
 		'update': async (payload) => {
 			const decoration = {
@@ -114,22 +179,17 @@ function openDecoration(avatarDecoration, index?: number) {
 			if (index == null) return;
 
 			update[index] = decoration;
-			await os.apiWithDialog('i/update', {
-				avatarDecorations: update,
-			});
-			$i.avatarDecorations = update;
+			await updateAvatarDecorations(update);
 		},
 		'detach': async () => {
 			const update = [...$i.avatarDecorations];
 			if (index == null) return;
 
 			update.splice(index, 1);
-			await os.apiWithDialog('i/update', {
-				avatarDecorations: update,
-			});
-			$i.avatarDecorations = update;
+			await updateAvatarDecorations(update);
 		},
-	}, 'closed');
+		closed: () => dispose(),
+	});
 }
 
 function detachAllDecorations() {
@@ -138,10 +198,7 @@ function detachAllDecorations() {
 		text: i18n.ts.areYouSure,
 	}).then(async ({ canceled }) => {
 		if (canceled) return;
-		await os.apiWithDialog('i/update', {
-			avatarDecorations: [],
-		});
-		$i.avatarDecorations = [];
+		await updateAvatarDecorations([]);
 	});
 }
 
@@ -172,5 +229,22 @@ definePage(() => ({
 	display: grid;
 	grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
 	grid-gap: 12px;
+}
+
+.decorationItem {
+	position: relative;
+}
+
+.dragHandle {
+	position: absolute;
+	top: 8px;
+	right: 8px;
+	z-index: 1;
+	width: 28px;
+	height: 28px;
+	border-radius: 999px;
+	cursor: move;
+	color: var(--MI_THEME-fgTransparentWeak);
+	background: var(--MI_THEME-bg);
 }
 </style>

@@ -3,15 +3,15 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { ref, defineAsyncComponent } from 'vue';
+import { ref } from 'vue';
 import { compareVersions } from 'compare-versions';
+import { isSafeMode } from '@@/js/config.js';
 import * as Misskey from 'misskey-js';
 import type { Parser, Interpreter, values, utils as utils_TypeReferenceOnly } from '@syuilo/aiscript';
 import type { FormWithDefault } from '@/utility/form.js';
 import { genId } from '@/utility/id.js';
 import { store } from '@/store.js';
 import * as os from '@/os.js';
-import { misskeyApi } from '@/utility/misskey-api.js';
 import { i18n } from '@/i18n.js';
 import { prefer } from '@/preferences.js';
 
@@ -25,7 +25,7 @@ export type Plugin = {
 	version: string;
 	author?: string;
 	description?: string;
-	permissions?: string[];
+	permissions?: (typeof Misskey.permissions)[number][];
 };
 
 export type AiScriptPluginMeta = {
@@ -33,7 +33,7 @@ export type AiScriptPluginMeta = {
 	version: string;
 	author: string;
 	description?: string;
-	permissions?: string[];
+	permissions?: (typeof Misskey.permissions)[number][];
 	config?: Record<string, any>;
 };
 
@@ -48,7 +48,7 @@ async function getParser(): Promise<Parser> {
 export function isSupportedAiScriptVersion(version: string): boolean {
 	try {
 		return (compareVersions(version, '0.12.0') >= 0);
-	} catch (err) {
+	} catch (_) {
 		return false;
 	}
 }
@@ -67,14 +67,13 @@ export async function parsePluginMeta(code: string): Promise<AiScriptPluginMeta>
 		throw new Error(`Aiscript version '${lv}' is not supported`);
 	}
 
-	const ast = await (async () => {
-		try {
-			const parser = await getParser();
-			return parser.parse(code);
-		} catch (err) {
-			throw new Error('Aiscript syntax error', { cause: err });
-		}
-	})();
+	let ast;
+	try {
+		const parser = await getParser();
+		ast = parser.parse(code);
+	} catch (_) {
+		throw new Error('Aiscript syntax error');
+	}
 
 	const meta = Interpreter.collectMetadata(ast);
 	if (meta == null) {
@@ -97,42 +96,63 @@ export async function parsePluginMeta(code: string): Promise<AiScriptPluginMeta>
 		version: version as string,
 		author: author as string,
 		description: description as string | undefined,
-		permissions: permissions as string[] | undefined,
+		permissions: permissions as (typeof Misskey.permissions)[number][] | undefined,
 		config: config as Record<string, any> | undefined,
 	};
 }
 
-export async function authorizePlugin(plugin: Plugin) {
-	if (plugin.permissions == null || plugin.permissions.length === 0) return;
-	if (Object.hasOwn(store.s.pluginTokens, plugin.installId)) return;
+function isPluginAuthorized(plugin: Plugin): boolean {
+	return !plugin.permissions?.length || !!store.r.pluginTokens.value[plugin.installId];
+}
 
-	const token = await new Promise<string>((res) => {
-		void os.popup(defineAsyncComponent(() => import('@/components/MkTokenGenerateWindow.vue')), {
-			title: i18n.ts.tokenRequested,
-			information: i18n.ts.pluginTokenRequestedDescription,
-			initialName: plugin.name,
-			initialPermissions: plugin.permissions as typeof Misskey.permissions[number][],
-		}, {
-			done: async result => {
-				const { name, permissions } = result;
-				const { token } = await misskeyApi('miauth/gen-token', {
-					session: null,
-					name: name,
-					permission: permissions,
-				});
-				res(token);
-			},
-		}, 'closed');
-	});
+export function isPluginActive(plugin: Plugin): boolean {
+	return plugin.active && isPluginAuthorized(plugin);
+}
 
-	store.set('pluginTokens', {
-		...store.s.pluginTokens,
-		[plugin.installId]: token,
-	});
+const pendingAuthorizations = new Set<string>();
+
+async function authorizePlugin(plugin: Plugin): Promise<boolean> {
+	if (isPluginAuthorized(plugin)) return true;
+	if (pendingAuthorizations.has(plugin.name)) return false;
+	pendingAuthorizations.add(plugin.name);
+
+	try {
+		const selection = await new Promise<{ name: string | null; permissions: string[] } | null>((resolve, reject) => {
+			let dispose: () => void;
+			os.popupAsyncWithDialog(import('@/components/MkTokenGenerateWindow.vue').then(x => x.default), {
+				title: i18n.ts.tokenRequested,
+				information: i18n.ts.pluginTokenRequestedDescription,
+				initialName: plugin.name,
+				initialPermissions: plugin.permissions,
+				submit: selection => {
+					resolve(selection);
+					return true;
+				},
+			}, {
+				closed: () => {
+					resolve(null);
+					dispose();
+				},
+			}).then(d => dispose = d.dispose, reject);
+		}).catch(() => null); // 読み込み失敗は popupAsyncWithDialog が通知する。
+		if (selection == null) return false;
+
+		const result = await os.apiWithDialog('miauth/gen-token', {
+			session: null,
+			name: selection.name,
+			permission: selection.permissions,
+		}).catch(() => null); // 発行失敗は apiWithDialog が通知する。
+		if (result == null) return false;
+
+		await store.set('pluginTokens', { ...store.s.pluginTokens, [plugin.installId]: result.token });
+		return true;
+	} finally {
+		pendingAuthorizations.delete(plugin.name);
+	}
 }
 
 export async function installPlugin(code: string, meta?: AiScriptPluginMeta) {
-	if (!code) return;
+	if (!code) return false;
 
 	let realMeta: AiScriptPluginMeta;
 	if (!meta) {
@@ -156,11 +176,11 @@ export async function installPlugin(code: string, meta?: AiScriptPluginMeta) {
 		src: code,
 	};
 
+	if (!await authorizePlugin(plugin)) return false;
+
 	prefer.commit('plugins', prefer.s.plugins.concat(plugin));
-
-	await authorizePlugin(plugin);
-
 	await launchPlugin(installId);
+	return true;
 }
 
 export async function uninstallPlugin(plugin: Plugin) {
@@ -234,18 +254,13 @@ function addPluginHandler<K extends keyof HandlerDef>(installId: Plugin['install
 }
 
 export function launchPlugins() {
-	return Promise.all(prefer.s.plugins.map(plugin => {
-		if (plugin.active) {
-			return launchPlugin(plugin.installId);
-		} else {
-			return Promise.resolve();
-		}
-	}));
+	return Promise.all(prefer.s.plugins.map(plugin => launchPlugin(plugin.installId)));
 }
 
 async function launchPlugin(id: Plugin['installId']): Promise<void> {
+	if (isSafeMode) return;
 	const plugin = prefer.s.plugins.find(x => x.installId === id);
-	if (!plugin) return;
+	if (!plugin || !isPluginActive(plugin)) return;
 
 	// 後方互換性のため
 	if (plugin.src == null) return;
@@ -262,8 +277,6 @@ async function launchPlugin(id: Plugin['installId']): Promise<void> {
 	}
 
 	systemLog('Starting plugin...');
-
-	await authorizePlugin(plugin);
 
 	const { Interpreter, utils } = await import('@syuilo/aiscript');
 	const { aiScriptReadline } = await import('@/aiscript/api.js');
@@ -340,11 +353,12 @@ export async function configPlugin(plugin: Plugin) {
 	reloadPlugin(plugin);
 }
 
-export function changePluginActive(plugin: Plugin, active: boolean) {
+export async function changePluginActive(plugin: Plugin, active: boolean) {
+	if (active && !await authorizePlugin(plugin)) return;
 	prefer.commit('plugins', prefer.s.plugins.map(x => x.installId === plugin.installId ? { ...x, active } : x));
 
 	if (active) {
-		launchPlugin(plugin.installId);
+		await launchPlugin(plugin.installId);
 	} else {
 		abortPlugin(plugin);
 	}
