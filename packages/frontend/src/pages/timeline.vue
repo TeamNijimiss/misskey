@@ -287,6 +287,7 @@ const headerActions = computed<PageHeaderItem[]>(() => {
 				ref: withSensitive,
 			}, {
 				type: 'switch',
+				icon: 'ti ti-file-ai',
 				text: i18n.ts.withAiGenerated,
 				ref: withAiGenerated,
 			}, {
