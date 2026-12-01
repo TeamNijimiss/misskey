@@ -18,12 +18,13 @@ SPDX-License-Identifier: AGPL-3.0-only
 	>
 		<div :class="$style.itemInner">
 			<div :class="$style.itemActionWrapper">
-				<MkButton :iconOnly="true" rounded @click="emit('showMenu', displayItem.item, $event)"><i class="ti ti-dots"></i></MkButton>
+				<MkButton :iconOnly="true" rounded data-testid="upload-item-menu" @click="emit('showMenu', displayItem.item, $event)"><i class="ti ti-dots"></i></MkButton>
 			</div>
 			<div :class="$style.itemThumbnail" :style="{ backgroundImage: `url(${ displayItem.item.thumbnail })` }" @click="onThumbnailClick(displayItem.item, $event)"></div>
 			<div :class="$style.itemBody">
 				<div>
 					<i v-if="displayItem.item.isSensitive" style="color: var(--MI_THEME-warn); margin-right: 0.5em;" class="ti ti-eye-exclamation"></i>
+					<i v-if="displayItem.item.isAiGenerated" class="ti ti-robot" style="margin-right: 0.5em;" role="img" :aria-label="i18n.ts.aiGenerated" :title="i18n.ts.aiGenerated"></i>
 					<MkCondensedLine :minScale="2 / 3">
 						<span>{{ displayItem.nameParts.baseName }}</span>
 						<span v-if="displayItem.nameParts.extension != null" style="opacity: 0.5;">{{ displayItem.nameParts.extension }}</span>

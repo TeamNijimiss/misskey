@@ -7,7 +7,7 @@ import * as Misskey from 'misskey-js';
 import { readAndCompressImage } from '@misskey-dev/browser-image-resizer';
 import isAnimated from 'is-file-animated';
 import { EventEmitter } from 'eventemitter3';
-import { computed, markRaw, onMounted, onUnmounted, ref, triggerRef } from 'vue';
+import { computed, markRaw, onMounted, onUnmounted, ref, toRef, triggerRef } from 'vue';
 import type { MenuItem } from '@/types/menu.js';
 import type { WatermarkLayers, WatermarkPreset } from '@/utility/watermark/WatermarkRenderer.js';
 import type { ImageFrameParams, ImageFramePreset } from '@/utility/image-frame-renderer/ImageFrameRenderer.js';
@@ -80,6 +80,7 @@ export type UploaderItem = {
 	watermarkLayers: WatermarkLayers | null;
 	imageFrameParams: ImageFrameParams | null;
 	isSensitive?: boolean;
+	isAiGenerated: boolean;
 	caption?: string | null;
 	abort?: (() => void) | null;
 	abortPreprocess?: (() => void) | null;
@@ -157,6 +158,7 @@ export function useUploader(options: {
 			watermarkLayers: watermarkPreset?.layers ?? null,
 			imageFrameParams: null,
 			isSensitive: isSensitiveForced(),
+			isAiGenerated: false,
 			file: markRaw(file),
 			objectUrl,
 		});
@@ -228,6 +230,11 @@ export function useUploader(options: {
 						item.isSensitive = value;
 					},
 				}),
+			}, {
+				type: 'switch',
+				text: i18n.ts.aiGenerated,
+				icon: 'ti ti-robot',
+				ref: toRef(item, 'isAiGenerated'),
 			}, {
 				text: i18n.ts.describeFile,
 				icon: 'ti ti-text-caption',
@@ -570,6 +577,7 @@ export function useUploader(options: {
 			name: getUploadName(item),
 			folderId: options.folderId === undefined ? prefer.s.uploadFolder : options.folderId,
 			isSensitive: isSensitiveForced() || (item.isSensitive ?? false),
+			isAiGenerated: item.isAiGenerated,
 			caption: item.caption ?? null,
 			onProgress: (progress) => {
 				if (item.progress == null) {
