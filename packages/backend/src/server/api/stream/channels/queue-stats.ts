@@ -4,21 +4,27 @@
  */
 
 import Xev from 'xev';
-import { Injectable } from '@nestjs/common';
+import { Inject, Injectable, Scope } from '@nestjs/common';
 import { bindThis } from '@/decorators.js';
 import { isJsonObject } from '@/misc/json-value.js';
 import type { JsonObject, JsonValue } from '@/misc/json-value.js';
-import Channel, { type MiChannelService } from '../channel.js';
+import Channel, { type ChannelRequest } from '../channel.js';
+import { REQUEST } from '@nestjs/core';
 
 const ev = new Xev();
 
-class QueueStatsChannel extends Channel {
+@Injectable({ scope: Scope.TRANSIENT })
+export class QueueStatsChannel extends Channel {
 	public readonly chName = 'queueStats';
-	public static readonly shouldShare = true;
-	public static readonly requireCredential = false as const;
+	public static shouldShare = true;
+	public static requireCredential = false as const;
+	private pendingLogListeners = new Set<{ event: string; listener: (statsLog: JsonObject) => void }>();
 
-	constructor(id: string, connection: Channel['connection']) {
-		super(id, connection, null);
+	constructor(
+		@Inject(REQUEST)
+		request: ChannelRequest,
+	) {
+		super(request);
 		//this.onStats = this.onStats.bind(this);
 		//this.onMessage = this.onMessage.bind(this);
 	}
@@ -40,9 +46,18 @@ class QueueStatsChannel extends Channel {
 				if (!isJsonObject(body)) return;
 				if (typeof body.id !== 'string') return;
 				if (typeof body.length !== 'number') return;
-				ev.once(`queueStatsLog:${body.id}`, statsLog => {
-					this.send('statsLog', statsLog);
-				});
+				{
+					const event = `queueStatsLog:${body.id}`;
+					const entry = {
+						event,
+						listener: (statsLog: JsonObject) => {
+							this.pendingLogListeners.delete(entry);
+							this.send('statsLog', statsLog);
+						},
+					};
+					this.pendingLogListeners.add(entry);
+					ev.once(event, entry.listener);
+				}
 				ev.emit('requestQueueStatsLog', {
 					id: body.id,
 					length: body.length,
@@ -54,24 +69,9 @@ class QueueStatsChannel extends Channel {
 	@bindThis
 	public dispose() {
 		ev.removeListener('queueStats', this.onStats);
-	}
-}
-
-@Injectable()
-export class QueueStatsChannelService implements MiChannelService<false> {
-	public readonly shouldShare = QueueStatsChannel.shouldShare;
-	public readonly requireCredential = QueueStatsChannel.requireCredential;
-	public readonly kind = QueueStatsChannel.kind;
-
-	constructor(
-	) {
-	}
-
-	@bindThis
-	public create(id: string, connection: Channel['connection'], dimension?: number | null): QueueStatsChannel {
-		return new QueueStatsChannel(
-			id,
-			connection,
-		);
+		for (const entry of this.pendingLogListeners) {
+			ev.removeListener(entry.event, entry.listener);
+		}
+		this.pendingLogListeners.clear();
 	}
 }

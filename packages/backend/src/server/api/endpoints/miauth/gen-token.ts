@@ -3,14 +3,11 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { Inject, Injectable } from '@nestjs/common';
+import { Injectable } from '@nestjs/common';
 import { Endpoint } from '@/server/api/endpoint-base.js';
-import type { AccessTokensRepository } from '@/models/_.js';
-import { IdService } from '@/core/IdService.js';
+import { AccessTokenService } from '@/core/AccessTokenService.js';
 import { NotificationService } from '@/core/NotificationService.js';
 import { secureRndstr } from '@/misc/secure-rndstr.js';
-import { DI } from '@/di-symbols.js';
-import { RoleService } from '@/core/RoleService.js';
 import { ApiError } from '../../error.js';
 
 export const meta = {
@@ -57,30 +54,13 @@ export const paramDef = {
 @Injectable()
 export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-disable-line import/no-default-export
 	constructor(
-		@Inject(DI.accessTokensRepository)
-		private accessTokensRepository: AccessTokensRepository,
-
-		private roleService: RoleService,
-		private idService: IdService,
+		private accessTokenService: AccessTokenService,
 		private notificationService: NotificationService,
 	) {
 		super(meta, paramDef, async (ps, me) => {
-			const currentCount = await accessTokensRepository.countBy({ userId: me.id });
-			if (currentCount >= (await this.roleService.getUserPolicies(me.id)).accessTokenLimit) {
-				throw new ApiError(meta.errors.tooManyAccessTokens);
-			}
-
-			// Generate access token
 			const accessToken = secureRndstr(32);
-
-			const now = new Date();
-
-			// Insert access token doc
-			await this.accessTokensRepository.insert({
-				id: this.idService.gen(now.getTime()),
-				lastUsedAt: now,
+			const issued = await this.accessTokenService.issue(me.id, {
 				session: ps.session,
-				userId: me.id,
 				token: accessToken,
 				hash: accessToken,
 				name: ps.name,
@@ -88,6 +68,7 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 				iconUrl: ps.iconUrl,
 				permission: ps.permission,
 			});
+			if (!issued) throw new ApiError(meta.errors.tooManyAccessTokens);
 
 			// アクセストークンが生成されたことを通知
 			this.notificationService.createNotification(me.id, 'createToken', {});

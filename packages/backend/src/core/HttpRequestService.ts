@@ -6,6 +6,7 @@
 import * as http from 'node:http';
 import * as https from 'node:https';
 import * as net from 'node:net';
+import * as stream from 'node:stream';
 import ipaddr from 'ipaddr.js';
 import CacheableLookup from 'cacheable-lookup';
 import fetch from 'node-fetch';
@@ -19,20 +20,17 @@ import { bindThis } from '@/decorators.js';
 import { validateContentTypeSetAsActivityPub } from '@/core/activitypub/misc/validator.js';
 import { assertActivityMatchesUrl, FetchAllowSoftFailMask } from '@/core/activitypub/misc/check-against-url.js';
 import type { IObject } from '@/core/activitypub/type.js';
-import type { Response } from 'node-fetch';
+import type { BodyInit, Response } from 'node-fetch';
 import type { URL } from 'node:url';
-import stream, { Duplex } from "node:stream";
-import { RequestOptions } from "https";
 
 export type HttpRequestSendOptions = {
 	throwErrorWhenResponseNotOk: boolean;
 	validators?: ((res: Response) => void)[];
 };
 
-declare module 'node:http' {
-	interface Agent {
-		createConnection(options: net.NetConnectOpts, callback?: (err: unknown, stream: net.Socket) => void): net.Socket;
-	}
+export function discardResponseBody(res: Response): void {
+	// node-fetch already listens for body errors. Destroying the body tears down its pipeline.
+	if (res.body instanceof stream.Readable) res.body.destroy();
 }
 
 class HttpRequestServiceAgent extends http.Agent {
@@ -44,18 +42,24 @@ class HttpRequestServiceAgent extends http.Agent {
 	}
 
 	@bindThis
-	public createConnection(options: net.NetConnectOpts, callback?: (err: Error | null, stream: net.Socket) => void): net.Socket {
-		const socket = super.createConnection(options, <(err: unknown, stream: net.Socket) => void> callback)
-			.on('connect', () => {
+	public createConnection(options: http.ClientRequestArgs, callback?: (err: Error | null, stream: stream.Duplex) => void): stream.Duplex {
+		const socket = super.createConnection(options, callback);
+
+		if (socket == null) {
+			throw new Error('Failed to create socket');
+		}
+
+		socket.on('connect', () => {
+			if (socket instanceof net.Socket && process.env.NODE_ENV === 'production') {
 				const address = socket.remoteAddress;
-				if (process.env.NODE_ENV === 'production') {
-					if (address && ipaddr.isValid(address)) {
-						if (this.isPrivateIp(address)) {
-							socket.destroy(new Error(`Blocked address: ${address}`));
-						}
+				if (address && ipaddr.isValid(address)) {
+					if (this.isPrivateIp(address)) {
+						socket.destroy(new Error(`Blocked address: ${address}`));
 					}
 				}
-			});
+			}
+		});
+
 		return socket;
 	}
 
@@ -83,17 +87,24 @@ class HttpsRequestServiceAgent extends https.Agent {
 	}
 
 	@bindThis
-	public createConnection(options: https.RequestOptions, callback?: (err: Error | null, stream: stream.Duplex) => void): stream.Duplex | null | undefined {
-		const socket = super.createConnection(options, callback)?.on('connect', () => {
-			const address = (socket as net.Socket).remoteAddress;
-			if (process.env.NODE_ENV === 'production') {
+	public createConnection(options: http.ClientRequestArgs, callback?: (err: Error | null, stream: stream.Duplex) => void): stream.Duplex {
+		const socket = super.createConnection(options, callback);
+
+		if (socket == null) {
+			throw new Error('Failed to create socket');
+		}
+
+		socket.on('connect', () => {
+			if (socket instanceof net.Socket && process.env.NODE_ENV === 'production') {
+				const address = socket.remoteAddress;
 				if (address && ipaddr.isValid(address)) {
 					if (this.isPrivateIp(address)) {
-						socket?.destroy(new Error(`Blocked address: ${address}`));
+						socket.destroy(new Error(`Blocked address: ${address}`));
 					}
 				}
 			}
 		});
+
 		return socket;
 	}
 
@@ -308,7 +319,7 @@ export class HttpRequestService {
 		url: string,
 		args: {
 			method?: string,
-			body?: string,
+			body?: BodyInit,
 			headers?: Record<string, string>,
 			timeout?: number,
 			size?: number,
@@ -322,38 +333,49 @@ export class HttpRequestService {
 		const timeout = args.timeout ?? 5000;
 
 		const controller = new AbortController();
-		setTimeout(() => {
-			controller.abort();
-		}, timeout);
+		const timer = setTimeout(() => controller.abort(), timeout);
+		let res: Response | undefined;
+		try {
+			const bearcaps = url.startsWith('bear:?') ? this.parseBearcaps(url) : undefined;
+			const isLocalAddressAllowed = args.isLocalAddressAllowed ?? false;
 
-		const bearcaps = url.startsWith('bear:?') ? this.parseBearcaps(url) : undefined;
-		const isLocalAddressAllowed = args.isLocalAddressAllowed ?? false;
+			res = await fetch(bearcaps?.url ?? url, {
+				method: args.method ?? 'GET',
+				headers: {
+					'User-Agent': this.config.userAgent,
+					...(args.headers ?? {}),
+					...(bearcaps?.token ? { Authorization: `Bearer ${bearcaps.token}` } : {}),
+				},
+				body: args.body,
+				size: args.size ?? 10 * 1024 * 1024,
+				agent: (url) => this.getAgentByUrl(url, false, isLocalAddressAllowed),
+				signal: controller.signal,
+			});
 
-		const res = await fetch(bearcaps?.url ?? url, {
-			method: args.method ?? 'GET',
-			headers: {
-				'User-Agent': this.config.userAgent,
-				...(args.headers ?? {}),
-				...(bearcaps?.token ? { Authorization: `Bearer ${bearcaps.token}` } : {}),
-			},
-			body: args.body,
-			size: args.size ?? 10 * 1024 * 1024,
-			// @ts-expect-error typedef of fetch does not considered for https agent
-			agent: (url) => this.getAgentByUrl(url, false, isLocalAddressAllowed),
-			signal: controller.signal,
-		});
-
-		if (!res.ok && extra.throwErrorWhenResponseNotOk) {
-			throw new StatusError(`${res.status} ${res.statusText}`, res.status, res.statusText);
-		}
-
-		if (res.ok) {
-			for (const validator of (extra.validators ?? [])) {
-				validator(res);
+			if (!res.ok && extra.throwErrorWhenResponseNotOk) {
+				throw new StatusError(`${res.status} ${res.statusText}`, res.status, res.statusText);
 			}
-		}
 
-		return res;
+			if (res.ok) {
+				for (const validator of (extra.validators ?? [])) {
+					validator(res);
+				}
+			}
+
+			// Keep the deadline active while the caller reads the body.
+			const body = res.body;
+			if (body instanceof stream.Readable && !body.closed) {
+				body.once('close', () => clearTimeout(timer));
+			} else {
+				clearTimeout(timer);
+			}
+
+			return res;
+		} catch (error) {
+			clearTimeout(timer);
+			if (res) discardResponseBody(res);
+			throw error;
+		}
 	}
 
 	// Bearcaps https://docs.joinmastodon.org/spec/bearcaps/

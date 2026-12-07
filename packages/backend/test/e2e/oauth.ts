@@ -11,6 +11,8 @@
 process.env.NODE_ENV = 'test';
 
 import * as assert from 'assert';
+import { randomUUID } from 'node:crypto';
+import { afterAll, beforeAll, beforeEach, describe, test } from 'vitest';
 import {
 	AuthorizationCode,
 	type AuthorizationTokenConfig,
@@ -19,15 +21,16 @@ import {
 	ResourceOwnerPassword,
 } from 'simple-oauth2';
 import pkceChallenge from 'pkce-challenge';
-import { JSDOM } from 'jsdom';
+import * as htmlParser from 'node-html-parser';
 import Fastify, { type FastifyInstance, type FastifyReply } from 'fastify';
-import { api, port, sendEnvUpdateRequest, signup } from '../utils.js';
+import { api, port, role, sendEnvUpdateRequest, signup, successfulApiCall } from '../utils.js';
 import type * as misskey from 'misskey-js';
 
 const host = `http://127.0.0.1:${port}`;
 
 const clientPort = port + 1;
 const redirect_uri = `http://127.0.0.1:${clientPort}/redirect`;
+const redirect_uri2 = `http://127.0.0.1:${clientPort}/redirect2`;
 
 const basicAuthParams: AuthorizationParamsExtended = {
 	redirect_uri,
@@ -73,11 +76,11 @@ const clientConfig: ModuleOptions<'client_id'> = {
 };
 
 function getMeta(html: string): { transactionId: string | undefined, clientName: string | undefined, clientLogo: string | undefined } {
-	const fragment = JSDOM.fragment(html);
+	const doc = htmlParser.parse(`<div>${html}</div>`);
 	return {
-		transactionId: fragment.querySelector<HTMLMetaElement>('meta[name="misskey:oauth:transaction-id"]')?.content,
-		clientName: fragment.querySelector<HTMLMetaElement>('meta[name="misskey:oauth:client-name"]')?.content,
-		clientLogo: fragment.querySelector<HTMLMetaElement>('meta[name="misskey:oauth:client-logo"]')?.content,
+		transactionId: doc.querySelector('meta[name="misskey:oauth:transaction-id"]')?.attributes.content,
+		clientName: doc.querySelector('meta[name="misskey:oauth:client-name"]')?.attributes.content,
+		clientLogo: doc.querySelector('meta[name="misskey:oauth:client-logo"]')?.attributes.content,
 	};
 }
 
@@ -145,11 +148,12 @@ function assertIndirectError(response: Response, error: string): void {
 	assert.ok(location.searchParams.has('state'));
 }
 
-async function assertDirectError(response: Response, status: number, error: string): Promise<void> {
+async function assertDirectError(response: Response, status: number, error: string, description?: string): Promise<void> {
 	assert.strictEqual(response.status, status);
 
-	const data = await response.json();
+	const data = await response.json() as { error: string; error_description?: string };
 	assert.strictEqual(data.error, error);
+	if (description !== undefined) assert.strictEqual(data.error_description, description);
 }
 
 describe('OAuth', () => {
@@ -184,6 +188,107 @@ describe('OAuth', () => {
 
 	afterAll(async () => {
 		await fastify.close();
+	});
+
+	describe('アクセストークンの発行上限', () => {
+		async function userWithLimit(limit: number) {
+			const user = await signup();
+			const assigned = await role(alice, { policies: { accessTokenLimit: { useDefault: false, priority: 1, value: limit } } });
+			await successfulApiCall({ endpoint: 'admin/roles/assign', parameters: { userId: user.id, roleId: assigned.id }, user: alice });
+			return user;
+		}
+
+		async function legacySession(user: misskey.entities.SignupResponse, appSecret?: string) {
+			if (!appSecret) {
+				const app = await successfulApiCall({
+					endpoint: 'app/create', parameters: { name: 'test app', description: '', permission: ['read:account'] }, user,
+				});
+				assert.ok(app.secret);
+				appSecret = app.secret;
+			}
+			const { token } = await successfulApiCall({ endpoint: 'auth/session/generate', parameters: { appSecret }, user });
+			return { appSecret, token };
+		}
+
+		async function oauthExchange(user: misskey.entities.SignupResponse) {
+			const { code_challenge, code_verifier } = await pkceChallenge(128);
+			const { code } = await fetchAuthorizationCode(user, 'read:account', code_challenge);
+			return () => fetch(new URL('/oauth/token', host), {
+				method: 'POST',
+				body: new URLSearchParams({ grant_type: 'authorization_code', client_id: clientConfig.client.id, redirect_uri, code, code_verifier }),
+			});
+		}
+
+		test('既定の10枠を共有し、上限での拒否と失効後の再発行ができる', async () => {
+			const user = await signup();
+			for (let i = 0; i < 9; i++) {
+				await successfulApiCall({ endpoint: 'miauth/gen-token', parameters: { session: randomUUID(), permission: [] }, user });
+			}
+			const exchange = await oauthExchange(user);
+			const granted = await exchange();
+			assert.strictEqual(granted.status, 200);
+			const { access_token } = await granted.json() as { access_token: string };
+
+			for (const session of [null, randomUUID()]) {
+				const res = await api('miauth/gen-token', { session, permission: [] }, user);
+				assert.strictEqual(res.status, 400);
+				assert.partialDeepStrictEqual(res.body, { error: { code: 'TOO_MANY_ACCESS_TOKENS' } });
+			}
+			const denied = await oauthExchange(user);
+			await assertDirectError(await denied(), 400, 'invalid_grant', 'Too many access tokens');
+			assert.strictEqual((await api('i/apps', {}, user)).body.length, 10);
+
+			await successfulApiCall({ endpoint: 'i/revoke-token', parameters: { token: access_token }, user });
+			await successfulApiCall({ endpoint: 'miauth/gen-token', parameters: { session: null, permission: [] }, user });
+			assert.strictEqual((await api('i/apps', {}, user)).body.length, 10);
+		});
+
+		test('同じ旧アプリを同時に認可しても1件だけ発行し、上限でも同じトークンを返す', async () => {
+			const user = await userWithLimit(1);
+			const first = await legacySession(user);
+			const second = await legacySession(user, first.appSecret);
+			const accept = (token: string) => api('auth/accept', { token }, user);
+			const accepted = await Promise.all([accept(first.token), accept(second.token)]);
+			assert.deepStrictEqual(accepted.map(r => r.status), [204, 204]);
+
+			const initial = await successfulApiCall({ endpoint: 'auth/session/userkey', parameters: first, user });
+			const existing = await successfulApiCall({ endpoint: 'auth/session/userkey', parameters: second, user });
+			assert.strictEqual(existing.accessToken, initial.accessToken);
+			const third = await legacySession(user, first.appSecret);
+			assert.strictEqual((await accept(third.token)).status, 204);
+			const reused = await successfulApiCall({ endpoint: 'auth/session/userkey', parameters: third, user });
+			assert.strictEqual(reused.accessToken, initial.accessToken);
+			assert.strictEqual((await api('i/apps', {}, user)).body.length, 1);
+
+			const other = await legacySession(user);
+			const denied = await accept(other.token);
+			assert.strictEqual(denied.status, 400);
+			assert.partialDeepStrictEqual(denied.body, { error: { code: 'TOO_MANY_ACCESS_TOKENS' } });
+			const pending = await api('auth/session/userkey', other, user);
+			assert.strictEqual(pending.status, 400);
+			assert.partialDeepStrictEqual(pending.body, { error: { code: 'PENDING_SESSION' } });
+			await successfulApiCall({ endpoint: 'i/revoke-token', parameters: { token: initial.accessToken }, user });
+			assert.strictEqual((await accept(other.token)).status, 204);
+		});
+
+		test('残り1枠の同時発行では経路をまたいでも1件だけ成功する', async () => {
+			const user = await userWithLimit(1);
+			const legacy = await legacySession(user);
+			const exchange = await oauthExchange(user);
+			const results = await Promise.all([
+				api('miauth/gen-token', { session: null, permission: [] }, user),
+				api('miauth/gen-token', { session: randomUUID(), permission: [] }, user),
+				api('auth/accept', { token: legacy.token }, user),
+				exchange(),
+			]);
+			assert.strictEqual(results.filter(r => r.status < 300).length, 1);
+			assert.strictEqual((await api('i/apps', {}, user)).body.length, 1);
+			for (const result of results) {
+				if (result.status < 300) continue;
+				if (result instanceof Response) await assertDirectError(result, 400, 'invalid_grant', 'Too many access tokens');
+				else assert.partialDeepStrictEqual(result.body, { error: { code: 'TOO_MANY_ACCESS_TOKENS' } });
+			}
+		});
 	});
 
 	test('Full flow', async () => {
@@ -315,6 +420,20 @@ describe('OAuth', () => {
 		assert.strictEqual(createResultBodyBob.createdNote.user.username, 'bob');
 	});
 
+	test('同じ認可画面の同時送信は一度だけ受理する', async () => {
+		const client = new AuthorizationCode(clientConfig);
+		const response = await fetch(client.authorizeURL(basicAuthParams));
+		assert.strictEqual(response.status, 200);
+		const { transactionId } = getMeta(await response.text());
+		assert.ok(transactionId);
+
+		const decisions = await Promise.all([
+			fetchDecision(transactionId, alice),
+			fetchDecision(transactionId, alice),
+		]);
+		assert.deepStrictEqual(decisions.map(decision => decision.status).sort(), [302, 403]);
+	});
+
 	// https://datatracker.ietf.org/doc/html/rfc7636.html
 	describe('PKCE', () => {
 		// https://datatracker.ietf.org/doc/html/rfc7636.html#section-4.4.1
@@ -394,6 +513,27 @@ describe('OAuth', () => {
 	// MUST deny the request and SHOULD revoke (when possible) all tokens
 	// previously issued based on that authorization code."
 	describe('Revoking authorization code', () => {
+		test('同時交換された認可コードから有効なトークンを残さない', async () => {
+			const { code_challenge, code_verifier } = await pkceChallenge(128);
+			const { client, code } = await fetchAuthorizationCode(alice, 'read:account', code_challenge);
+			const params = { code, redirect_uri, code_verifier } as AuthorizationTokenConfigExtended;
+			const results = await Promise.allSettled([client.getToken(params), client.getToken(params)]);
+			assert.ok(results.some(result => result.status === 'rejected'));
+
+			for (const result of results) {
+				if (result.status === 'rejected') {
+					assert.strictEqual((result.reason as GetTokenError).data.payload.error, 'invalid_grant');
+				} else {
+					const response = await fetch(new URL('/oauth/token/introspect', host), {
+						method: 'post',
+						body: new URLSearchParams({ token: result.value.token.access_token as string }),
+					});
+					assert.strictEqual(response.status, 200);
+					assert.deepStrictEqual(await response.json(), { active: false });
+				}
+			}
+		});
+
 		test('On success', async () => {
 			const { code_challenge, code_verifier } = await pkceChallenge(128);
 			const { client, code } = await fetchAuthorizationCode(alice, 'write:notes', code_challenge);
@@ -704,7 +844,7 @@ describe('OAuth', () => {
 		const response = await fetch(new URL('.well-known/oauth-authorization-server', host));
 		assert.strictEqual(response.status, 200);
 
-		const body = await response.json();
+		const body = await response.json() as any;
 		assert.strictEqual(body.issuer, 'http://misskey.local');
 		assert.ok(body.scopes_supported.includes('write:notes'));
 	});
@@ -807,65 +947,131 @@ describe('OAuth', () => {
 		});
 	});
 
-	// https://indieauth.spec.indieweb.org/#client-information-discovery
-	describe('Client Information Discovery', () => {
-		describe('Redirection', () => {
-			const tests: Record<string, (reply: FastifyReply) => void> = {
-				'Read HTTP header': reply => {
-					reply.header('Link', '</redirect>; rel="redirect_uri"');
-					reply.send(`
-						<!DOCTYPE html>
-						<div class="h-app"><a href="/" class="u-url p-name">Misklient
-					`);
+	describe('Token endpoint', () => {
+		test('Accept JSON payload', async () => {
+			const { code_challenge, code_verifier } = await pkceChallenge(128);
+			const { code } = await fetchAuthorizationCode(alice, 'write:notes', code_challenge);
+
+			const response = await fetch(new URL('/oauth/token', host), {
+				method: 'post',
+				headers: {
+					'content-type': 'application/json',
 				},
-				'Mixed links': reply => {
-					reply.header('Link', '</redirect>; rel="redirect_uri"');
-					reply.send(`
-						<!DOCTYPE html>
-						<link rel="redirect_uri" href="/redirect2" />
-						<div class="h-app"><a href="/" class="u-url p-name">Misklient
-					`);
-				},
-				'Multiple items in Link header': reply => {
-					reply.header('Link', '</redirect2>; rel="redirect_uri",</redirect>; rel="redirect_uri"');
-					reply.send(`
-						<!DOCTYPE html>
-						<div class="h-app"><a href="/" class="u-url p-name">Misklient
-					`);
-				},
-				'Multiple items in HTML': reply => {
-					reply.send(`
-						<!DOCTYPE html>
-						<link rel="redirect_uri" href="/redirect2" />
-						<link rel="redirect_uri" href="/redirect" />
-						<div class="h-app"><a href="/" class="u-url p-name">Misklient
-					`);
-				},
+				body: JSON.stringify({
+					grant_type: 'authorization_code',
+					code,
+					client_id: clientConfig.client.id,
+					redirect_uri,
+					code_verifier,
+				}),
+			});
+
+			assert.strictEqual(response.status, 200);
+			const tokenResponse = await response.json() as {
+				access_token: string;
+				token_type: string;
+				scope: string;
 			};
+			assert.strictEqual(typeof tokenResponse.access_token, 'string');
+			assert.strictEqual(tokenResponse.token_type, 'Bearer');
+			assert.strictEqual(tokenResponse.scope, 'write:notes');
+		});
 
-			for (const [title, replyFunc] of Object.entries(tests)) {
-				test(title, async () => {
-					sender = replyFunc;
+		test('Accept x-www-form-urlencoded payload', async () => {
+			const { code_challenge, code_verifier } = await pkceChallenge(128);
+			const { code } = await fetchAuthorizationCode(alice, 'write:notes', code_challenge);
 
-					const client = new AuthorizationCode(clientConfig);
+			const response = await fetch(new URL('/oauth/token', host), {
+				method: 'post',
+				headers: {
+					'content-type': 'application/x-www-form-urlencoded',
+				},
+				body: new URLSearchParams({
+					grant_type: 'authorization_code',
+					code,
+					client_id: clientConfig.client.id,
+					redirect_uri,
+					code_verifier,
+				}),
+			});
 
-					const response = await fetch(client.authorizeURL({
-						redirect_uri,
-						scope: 'write:notes',
-						state: 'state',
-						code_challenge: 'code',
-						code_challenge_method: 'S256',
-					} as AuthorizationParamsExtended));
-					assert.strictEqual(response.status, 200);
-				});
+			assert.strictEqual(response.status, 200);
+			const tokenResponse = await response.json() as {
+				access_token: string;
+				token_type: string;
+				scope: string;
+			};
+			assert.strictEqual(typeof tokenResponse.access_token, 'string');
+			assert.strictEqual(tokenResponse.token_type, 'Bearer');
+			assert.strictEqual(tokenResponse.scope, 'write:notes');
+		});
+	});
+
+	describe('io SSO', () => {
+		test('登録したクライアント名と転送先を優先する', async () => {
+			const created = await api('admin/indie-auth/create', {
+				id: clientConfig.client.id,
+				name: '登録済みクライアント',
+				redirectUris: [redirect_uri2],
+			}, alice);
+			assert.strictEqual(created.status, 200);
+			try {
+				const client = new AuthorizationCode(clientConfig);
+				const response = await fetch(client.authorizeURL({ ...basicAuthParams, redirect_uri: redirect_uri2 }));
+				assert.strictEqual(response.status, 200);
+				assert.strictEqual(getMeta(await response.text()).clientName, '登録済みクライアント');
+				const rejected = await fetch(client.authorizeURL(basicAuthParams), { redirect: 'manual' });
+				await assertDirectError(rejected, 400, 'invalid_request');
+			} finally {
+				const deleted = await api('admin/indie-auth/delete', { id: clientConfig.client.id }, alice);
+				assert.strictEqual(deleted.status, 204);
 			}
+		});
 
-			test('No item', async () => {
+		test('発行したトークンで利用者情報と有効性を取得する', async () => {
+			const { code_challenge, code_verifier } = await pkceChallenge(128);
+			const { client, code } = await fetchAuthorizationCode(alice, 'read:account', code_challenge);
+			const token = await client.getToken({ code, redirect_uri, code_verifier } as AuthorizationTokenConfigExtended);
+			const accessToken = token.token.access_token as string;
+			const userinfo = await fetch(new URL('/oauth/api/userinfo', host), {
+				headers: { Authorization: `Bearer ${accessToken}` },
+			});
+			assert.strictEqual(userinfo.status, 200);
+			assert.strictEqual(userinfo.headers.get('cache-control'), 'no-store');
+			const user = await userinfo.json() as { sub: string; preferred_username: string };
+			assert.strictEqual(user.sub, alice.id);
+			assert.strictEqual(user.preferred_username, alice.username);
+
+			const introspection = await fetch(new URL('/oauth/token/introspect', host), {
+				method: 'post',
+				body: new URLSearchParams({ token: accessToken }),
+			});
+			assert.strictEqual(introspection.status, 200);
+			assert.strictEqual(introspection.headers.get('cache-control'), 'no-store');
+			const result = await introspection.json() as { active: boolean; user_id: string; client_id: string; scope: string };
+			assert.strictEqual(result.active, true);
+			assert.strictEqual(result.user_id, alice.id);
+			assert.strictEqual(result.client_id, clientConfig.client.id);
+			assert.strictEqual(result.scope, 'read:account');
+
+			const anonymous = await fetch(new URL('/oauth/api/userinfo', host));
+			assert.strictEqual(anonymous.status, 401);
+		});
+	});
+
+	describe('Client Information Discovery', () => {
+		// https://indieauth.spec.indieweb.org/#client-information-discovery
+		describe('JSON client metadata (11 July 2024)', () => {
+			test('Read JSON document', async () => {
 				sender = (reply): void => {
-					reply.send(`
-						<!DOCTYPE html>
-						<div class="h-app"><a href="/" class="u-url p-name">Misklient
-					`);
+					reply.header('content-type', 'application/json');
+					reply.send({
+						client_id: `http://127.0.0.1:${clientPort}/`,
+						client_uri: `http://127.0.0.1:${clientPort}/`,
+						client_name: 'Misklient JSON',
+						logo_uri: '/logo.png',
+						redirect_uris: ['/redirect'],
+					});
 				};
 
 				const client = new AuthorizationCode(clientConfig);
@@ -877,119 +1083,293 @@ describe('OAuth', () => {
 					code_challenge: 'code',
 					code_challenge_method: 'S256',
 				} as AuthorizationParamsExtended));
+				assert.strictEqual(response.status, 200);
+				const meta = getMeta(await response.text());
+				assert.strictEqual(meta.clientName, 'Misklient JSON');
+				assert.strictEqual(meta.clientLogo, `http://127.0.0.1:${clientPort}/logo.png`);
+			});
 
-				// direct error because there's no redirect URI to ping
+			test('Merge Link header redirect_uri with JSON redirect_uris', async () => {
+				sender = (reply): void => {
+					reply.header('Link', '</redirect2>; rel="redirect_uri"');
+					reply.header('content-type', 'application/json');
+					reply.send({
+						client_id: `http://127.0.0.1:${clientPort}/`,
+						client_uri: `http://127.0.0.1:${clientPort}/`,
+						client_name: 'Misklient JSON',
+						redirect_uris: ['/redirect'],
+					});
+				};
+
+				const client = new AuthorizationCode(clientConfig);
+
+				const ok1 = await fetch(client.authorizeURL({
+					redirect_uri,
+					scope: 'write:notes',
+					state: 'state',
+					code_challenge: 'code',
+					code_challenge_method: 'S256',
+				} as AuthorizationParamsExtended));
+				assert.strictEqual(ok1.status, 200);
+
+				const ok2 = await fetch(client.authorizeURL({
+					redirect_uri: redirect_uri2,
+					scope: 'write:notes',
+					state: 'state',
+					code_challenge: 'code',
+					code_challenge_method: 'S256',
+				} as AuthorizationParamsExtended));
+				assert.strictEqual(ok2.status, 200);
+			});
+
+			test('Reject when client_id does not match retrieved URL', async () => {
+				sender = (reply): void => {
+					reply.header('content-type', 'application/json');
+					reply.send({
+						client_id: `http://127.0.0.1:${clientPort}/mismatch`,
+						client_uri: `http://127.0.0.1:${clientPort}/`,
+						redirect_uris: ['/redirect'],
+					});
+				};
+
+				const client = new AuthorizationCode(clientConfig);
+				const response = await fetch(client.authorizeURL({
+					redirect_uri,
+					scope: 'write:notes',
+					state: 'state',
+					code_challenge: 'code',
+					code_challenge_method: 'S256',
+				} as AuthorizationParamsExtended));
+				await assertDirectError(response, 400, 'invalid_request');
+			});
+
+			test('Reject when client_uri is not a prefix of client_id', async () => {
+				sender = (reply): void => {
+					reply.header('content-type', 'application/json');
+					reply.send({
+						client_id: `http://127.0.0.1:${clientPort}/`,
+						client_uri: `http://127.0.0.1:${clientPort}/no-prefix/`,
+						redirect_uris: ['/redirect'],
+					});
+				};
+
+				const client = new AuthorizationCode(clientConfig);
+				const response = await fetch(client.authorizeURL({
+					redirect_uri,
+					scope: 'write:notes',
+					state: 'state',
+					code_challenge: 'code',
+					code_challenge_method: 'S256',
+				} as AuthorizationParamsExtended));
+				await assertDirectError(response, 400, 'invalid_request');
+			});
+
+			test('Reject when JSON metadata has no redirect_uris and no Link header', async () => {
+				sender = (reply): void => {
+					reply.header('content-type', 'application/json');
+					reply.send({
+						client_id: `http://127.0.0.1:${clientPort}/`,
+						client_uri: `http://127.0.0.1:${clientPort}/`,
+						client_name: 'Misklient JSON',
+					});
+				};
+
+				const client = new AuthorizationCode(clientConfig);
+				const response = await fetch(client.authorizeURL({
+					redirect_uri,
+					scope: 'write:notes',
+					state: 'state',
+					code_challenge: 'code',
+					code_challenge_method: 'S256',
+				} as AuthorizationParamsExtended));
 				await assertDirectError(response, 400, 'invalid_request');
 			});
 		});
 
-		test('Disallow loopback', async () => {
-			await sendEnvUpdateRequest({ key: 'MISSKEY_TEST_CHECK_IP_RANGE', value: '1' });
+		// https://indieauth.spec.indieweb.org/20220212/#client-information-discovery
+		describe('HTML link client metadata (12 Feb 2022)', () => {
+			describe('Redirection', () => {
+				const tests: Record<string, (reply: FastifyReply) => void> = {
+					'Read HTTP header': reply => {
+						reply.header('Link', '</redirect>; rel="redirect_uri"');
+						reply.send(`
+							<!DOCTYPE html>
+							<div class="h-app"><a href="/" class="u-url p-name">Misklient
+						`);
+					},
+					'Mixed links': reply => {
+						reply.header('Link', '</redirect>; rel="redirect_uri"');
+						reply.send(`
+							<!DOCTYPE html>
+							<link rel="redirect_uri" href="/redirect2" />
+							<div class="h-app"><a href="/" class="u-url p-name">Misklient
+						`);
+					},
+					'Multiple items in Link header': reply => {
+						reply.header('Link', '</redirect2>; rel="redirect_uri",</redirect>; rel="redirect_uri"');
+						reply.send(`
+							<!DOCTYPE html>
+							<div class="h-app"><a href="/" class="u-url p-name">Misklient
+						`);
+					},
+					'Multiple items in HTML': reply => {
+						reply.send(`
+							<!DOCTYPE html>
+							<link rel="redirect_uri" href="/redirect2" />
+							<link rel="redirect_uri" href="/redirect" />
+							<div class="h-app"><a href="/" class="u-url p-name">Misklient
+						`);
+					},
+				};
 
-			const client = new AuthorizationCode(clientConfig);
-			const response = await fetch(client.authorizeURL({
-				redirect_uri,
-				scope: 'write:notes',
-				state: 'state',
-				code_challenge: 'code',
-				code_challenge_method: 'S256',
-			} as AuthorizationParamsExtended));
-			await assertDirectError(response, 400, 'invalid_request');
-		});
+				for (const [title, replyFunc] of Object.entries(tests)) {
+					test(title, async () => {
+						sender = replyFunc;
 
-		test('Missing name', async () => {
-			sender = (reply): void => {
-				reply.header('Link', '</redirect>; rel="redirect_uri"');
-				reply.send();
-			};
+						const client = new AuthorizationCode(clientConfig);
 
-			const client = new AuthorizationCode(clientConfig);
+						const response = await fetch(client.authorizeURL({
+							redirect_uri,
+							scope: 'write:notes',
+							state: 'state',
+							code_challenge: 'code',
+							code_challenge_method: 'S256',
+						} as AuthorizationParamsExtended));
+						assert.strictEqual(response.status, 200);
+					});
+				}
 
-			const response = await fetch(client.authorizeURL({
-				redirect_uri,
-				scope: 'write:notes',
-				state: 'state',
-				code_challenge: 'code',
-				code_challenge_method: 'S256',
-			} as AuthorizationParamsExtended));
-			assert.strictEqual(response.status, 200);
-			assert.strictEqual(getMeta(await response.text()).clientName, `http://127.0.0.1:${clientPort}/`);
-		});
+				test('No item', async () => {
+					sender = (reply): void => {
+						reply.send(`
+							<!DOCTYPE html>
+							<div class="h-app"><a href="/" class="u-url p-name">Misklient
+						`);
+					};
 
-		test('With Logo', async () => {
-			sender = (reply): void => {
-				reply.header('Link', '</redirect>; rel="redirect_uri"');
-				reply.send(`
-					<!DOCTYPE html>
-					<div class="h-app">
-						<a href="/" class="u-url p-name">Misklient</a>
-						<img src="/logo.png" class="u-logo" />
-					</div>
-				`);
-				reply.send();
-			};
+					const client = new AuthorizationCode(clientConfig);
 
-			const client = new AuthorizationCode(clientConfig);
+					const response = await fetch(client.authorizeURL({
+						redirect_uri,
+						scope: 'write:notes',
+						state: 'state',
+						code_challenge: 'code',
+						code_challenge_method: 'S256',
+					} as AuthorizationParamsExtended));
 
-			const response = await fetch(client.authorizeURL({
-				redirect_uri,
-				scope: 'write:notes',
-				state: 'state',
-				code_challenge: 'code',
-				code_challenge_method: 'S256',
-			} as AuthorizationParamsExtended));
-			assert.strictEqual(response.status, 200);
-			const meta = getMeta(await response.text());
-			assert.strictEqual(meta.clientName, 'Misklient');
-			assert.strictEqual(meta.clientLogo, `http://127.0.0.1:${clientPort}/logo.png`);
-		});
+					// direct error because there's no redirect URI to ping
+					await assertDirectError(response, 400, 'invalid_request');
+				});
+			});
 
-		test('Missing Logo', async () => {
-			sender = (reply): void => {
-				reply.header('Link', '</redirect>; rel="redirect_uri"');
-				reply.send(`
-					<!DOCTYPE html>
-					<div class="h-app"><a href="/" class="u-url p-name">Misklient
-				`);
-				reply.send();
-			};
+			test('Disallow loopback', async () => {
+				await sendEnvUpdateRequest({ key: 'MISSKEY_TEST_CHECK_IP_RANGE', value: '1' });
 
-			const client = new AuthorizationCode(clientConfig);
+				const client = new AuthorizationCode(clientConfig);
+				const response = await fetch(client.authorizeURL({
+					redirect_uri,
+					scope: 'write:notes',
+					state: 'state',
+					code_challenge: 'code',
+					code_challenge_method: 'S256',
+				} as AuthorizationParamsExtended));
+				await assertDirectError(response, 400, 'invalid_request');
+			});
 
-			const response = await fetch(client.authorizeURL({
-				redirect_uri,
-				scope: 'write:notes',
-				state: 'state',
-				code_challenge: 'code',
-				code_challenge_method: 'S256',
-			} as AuthorizationParamsExtended));
-			assert.strictEqual(response.status, 200);
-			const meta = getMeta(await response.text());
-			assert.strictEqual(meta.clientName, 'Misklient');
-			assert.strictEqual(meta.clientLogo, undefined);
-		});
+			test('Missing name', async () => {
+				sender = (reply): void => {
+					reply.header('Link', '</redirect>; rel="redirect_uri"');
+					reply.send();
+				};
 
-		test('Mismatching URL in h-app', async () => {
-			sender = (reply): void => {
-				reply.header('Link', '</redirect>; rel="redirect_uri"');
-				reply.send(`
-					<!DOCTYPE html>
-					<div class="h-app"><a href="/foo" class="u-url p-name">Misklient
-				`);
-				reply.send();
-			};
+				const client = new AuthorizationCode(clientConfig);
 
-			const client = new AuthorizationCode(clientConfig);
+				const response = await fetch(client.authorizeURL({
+					redirect_uri,
+					scope: 'write:notes',
+					state: 'state',
+					code_challenge: 'code',
+					code_challenge_method: 'S256',
+				} as AuthorizationParamsExtended));
+				assert.strictEqual(response.status, 200);
+				assert.strictEqual(getMeta(await response.text()).clientName, `http://127.0.0.1:${clientPort}/`);
+			});
 
-			const response = await fetch(client.authorizeURL({
-				redirect_uri,
-				scope: 'write:notes',
-				state: 'state',
-				code_challenge: 'code',
-				code_challenge_method: 'S256',
-			} as AuthorizationParamsExtended));
-			assert.strictEqual(response.status, 200);
-			assert.strictEqual(getMeta(await response.text()).clientName, `http://127.0.0.1:${clientPort}/`);
+			test('With Logo', async () => {
+				sender = (reply): void => {
+					reply.header('Link', '</redirect>; rel="redirect_uri"');
+					reply.send(`
+						<!DOCTYPE html>
+						<div class="h-app">
+							<a href="/" class="u-url p-name">Misklient</a>
+							<img src="/logo.png" class="u-logo" />
+						</div>
+					`);
+					reply.send();
+				};
+
+				const client = new AuthorizationCode(clientConfig);
+
+				const response = await fetch(client.authorizeURL({
+					redirect_uri,
+					scope: 'write:notes',
+					state: 'state',
+					code_challenge: 'code',
+					code_challenge_method: 'S256',
+				} as AuthorizationParamsExtended));
+				assert.strictEqual(response.status, 200);
+				const meta = getMeta(await response.text());
+				assert.strictEqual(meta.clientName, 'Misklient');
+				assert.strictEqual(meta.clientLogo, `http://127.0.0.1:${clientPort}/logo.png`);
+			});
+
+			test('Missing Logo', async () => {
+				sender = (reply): void => {
+					reply.header('Link', '</redirect>; rel="redirect_uri"');
+					reply.send(`
+						<!DOCTYPE html>
+						<div class="h-app"><a href="/" class="u-url p-name">Misklient
+					`);
+					reply.send();
+				};
+
+				const client = new AuthorizationCode(clientConfig);
+
+				const response = await fetch(client.authorizeURL({
+					redirect_uri,
+					scope: 'write:notes',
+					state: 'state',
+					code_challenge: 'code',
+					code_challenge_method: 'S256',
+				} as AuthorizationParamsExtended));
+				assert.strictEqual(response.status, 200);
+				const meta = getMeta(await response.text());
+				assert.strictEqual(meta.clientName, 'Misklient');
+				assert.strictEqual(meta.clientLogo, undefined);
+			});
+
+			test('Mismatching URL in h-app', async () => {
+				sender = (reply): void => {
+					reply.header('Link', '</redirect>; rel="redirect_uri"');
+					reply.send(`
+						<!DOCTYPE html>
+						<div class="h-app"><a href="/foo" class="u-url p-name">Misklient
+					`);
+					reply.send();
+				};
+
+				const client = new AuthorizationCode(clientConfig);
+
+				const response = await fetch(client.authorizeURL({
+					redirect_uri,
+					scope: 'write:notes',
+					state: 'state',
+					code_challenge: 'code',
+					code_challenge_method: 'S256',
+				} as AuthorizationParamsExtended));
+				assert.strictEqual(response.status, 200);
+				assert.strictEqual(getMeta(await response.text()).clientName, `http://127.0.0.1:${clientPort}/`);
+			});
 		});
 	});
 

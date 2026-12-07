@@ -39,7 +39,8 @@ interface IEndpointMetaBase {
 	 */
 	readonly requireAdmin?: boolean;
 
-	readonly requiredRolePolicy?: KeyOf<'RolePolicies'>;
+	/** 配列を指定した場合はすべてのポリシーが必要。 */
+	readonly requiredRolePolicy?: KeyOf<'RolePolicies'> | ReadonlyArray<KeyOf<'RolePolicies'>>;
 
 	/**
 	 * 引っ越し済みのユーザーによるリクエストを禁止するか

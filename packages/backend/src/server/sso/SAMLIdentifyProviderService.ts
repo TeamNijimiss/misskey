@@ -1,14 +1,11 @@
-import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import * as jose from 'jose';
 import * as Redis from 'ioredis';
 import * as saml from 'samlify';
 import * as validator from '@authenio/samlify-node-xmllint';
-import fastifyView from '@fastify/view';
 import fastifyCors from '@fastify/cors';
 import fastifyFormbody from '@fastify/formbody';
 import fastifyHttpErrorsEnhanced from 'fastify-http-errors-enhanced';
-import pug from 'pug';
 import xmlbuilder from 'xmlbuilder';
 import { Inject, Injectable } from '@nestjs/common';
 import { IsNull, Not } from 'typeorm';
@@ -27,6 +24,8 @@ import type { MiLocalUser } from '@/models/User.js';
 import { bindThis } from '@/decorators.js';
 import { DI } from '@/di-symbols.js';
 import { normalizeEmailAddress } from '@/misc/normalize-email-address.js';
+import { HtmlTemplateService } from '@/server/web/HtmlTemplateService.js';
+import { SsoPage } from '@/server/web/views/sso.js';
 import type { FastifyInstance } from 'fastify';
 
 @Injectable()
@@ -48,6 +47,7 @@ export class SAMLIdentifyProviderService {
 		private roleService: RoleService,
 		private cacheService: CacheService,
 		private loggerService: LoggerService,
+		private htmlTemplateService: HtmlTemplateService,
 	) {
 		this.#logger = this.loggerService.getLogger('sso:saml');
 		saml.setSchemaValidator(validator);
@@ -190,24 +190,16 @@ export class SAMLIdentifyProviderService {
 		fastify.register(fastifyHttpErrorsEnhanced, { preHandler: (error: Error): Error => { this.#logger.error(error); return error; } });
 		fastify.register(fastifyFormbody);
 		fastify.register(fastifyCors);
-		fastify.register(fastifyView, {
-			root: fileURLToPath(new URL('../web/views', import.meta.url)),
-			engine: { pug },
-			defaultContext: {
-				version: this.config.version,
-				config: this.config,
-			},
-		});
 
 		fastify.all<{
 			Params: { serviceId: string };
-			Querystring?: { SAMLRequest?: string; RelayState?: string, prompt?: string };
+			Querystring?: { SAMLRequest?: string; RelayState?: string; SigAlg?: string; Signature?: string; prompt?: string };
 			Body?: { SAMLRequest?: string; RelayState?: string, prompt?: string };
 		}>('/:serviceId', async (request, reply) => {
 			const serviceId = request.params.serviceId;
 			const binding = request.query?.SAMLRequest ? 'redirect' : 'post';
 			const samlRequest = request.query?.SAMLRequest ?? request.body?.SAMLRequest;
-			const relayState = request.query?.RelayState ?? request.body?.RelayState;
+			const relayState = request.query?.RelayState ?? (binding === 'post' ? request.body?.RelayState : undefined);
 			const prompt = request.query?.prompt ?? request.body?.prompt ?? 'consent';
 
 			const ssoServiceProvider = await this.singleSignOnServiceProviderRepository.findOneBy({ id: serviceId, type: 'saml', privateKey: Not(IsNull()) });
@@ -247,7 +239,20 @@ export class SAMLIdentifyProviderService {
 			});
 
 			try {
-				const parsed = await idp.parseLoginRequest(sp, binding, { query: request.query, body: request.body });
+				const samlHttpRequest: Parameters<typeof idp.parseLoginRequest>[2] = { query: request.query, body: request.body };
+				if (binding === 'redirect') {
+					const signedValues = [request.query?.SAMLRequest, relayState, request.query?.SigAlg, request.query?.Signature];
+					if (signedValues.some(Array.isArray)) throw new Error('Duplicate SAML HTTP-Redirect parameters');
+
+					const rawQuery = (request.raw.url ?? request.url).match(/^[^?#]*\?([^#]*)/)?.[1] ?? '';
+					const rawFields = rawQuery.split('&');
+					const signedFields = ['SAMLRequest', ...(relayState === undefined ? [] : ['RelayState']), 'SigAlg'];
+					// Use the original encoding in SAML signature order, excluding Signature and unrelated parameters.
+					samlHttpRequest.octetString = signedFields
+						.map(name => rawFields.find(field => field.startsWith(`${name}=`)) ?? '')
+						.join('&');
+				}
+				const parsed = await idp.parseLoginRequest(sp, binding, samlHttpRequest);
 				this.#logger.info('Parsed SAML request', { saml: parsed });
 
 				const transactionId = randomUUID();
@@ -265,12 +270,13 @@ export class SAMLIdentifyProviderService {
 				this.#logger.info(`Rendering authorization page for "${ssoServiceProvider.name ?? ssoServiceProvider.issuer}"`);
 
 				reply.header('Cache-Control', 'no-store');
-				return await reply.view('sso', {
+				return await HtmlTemplateService.replyHtml(reply, SsoPage({
+					...await this.htmlTemplateService.getCommonData(),
 					transactionId: transactionId,
 					serviceName: ssoServiceProvider.name ?? ssoServiceProvider.issuer,
 					kind: 'saml',
 					prompt: prompt,
-				});
+				}));
 			} catch (err) {
 				this.#logger.error('Failed to parse SAML request', { error: err });
 				const traceableError = err as Error & { code?: string };

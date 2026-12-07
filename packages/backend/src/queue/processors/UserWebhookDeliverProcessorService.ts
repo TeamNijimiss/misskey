@@ -9,7 +9,7 @@ import { DI } from '@/di-symbols.js';
 import type { WebhooksRepository } from '@/models/_.js';
 import type { Config } from '@/config.js';
 import type Logger from '@/logger.js';
-import { HttpRequestService } from '@/core/HttpRequestService.js';
+import { discardResponseBody, HttpRequestService } from '@/core/HttpRequestService.js';
 import { StatusError } from '@/misc/status-error.js';
 import { bindThis } from '@/decorators.js';
 import { QueueLoggerService } from '../QueueLoggerService.js';
@@ -57,6 +57,8 @@ export class UserWebhookDeliverProcessorService {
 				}),
 			});
 
+			discardResponseBody(res);
+
 			this.webhooksRepository.update({ id: job.data.webhookId }, {
 				latestSentAt: new Date(),
 				latestStatus: res.status,
@@ -76,7 +78,7 @@ export class UserWebhookDeliverProcessorService {
 				}
 
 				// 5xx etc.
-				throw new Error(`${res.statusCode} ${res.statusMessage}`, { cause: res });
+				throw new Error(`${res.statusCode} ${res.statusMessage}`);
 			} else {
 				// DNS error, socket error, timeout ...
 				throw res;

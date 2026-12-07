@@ -4,7 +4,7 @@
  */
 
 import { Inject, Injectable } from '@nestjs/common';
-import { In } from 'typeorm';
+import { EntityNotFoundError, In } from 'typeorm';
 import { ModuleRef } from '@nestjs/core';
 import { DI } from '@/di-symbols.js';
 import type { Packed } from '@/misc/json-schema.js';
@@ -48,6 +48,17 @@ function getAppearNoteIds(notes: MiNote[]): Set<string> {
 		}
 	}
 	return appearNoteIds;
+}
+
+async function nullIfEntityNotFound<T>(promise: Promise<T>): Promise<T | null> {
+	try {
+		return await promise;
+	} catch (err) {
+		if (err instanceof EntityNotFoundError) {
+			return null;
+		}
+		throw err;
+	}
 }
 
 @Injectable()
@@ -145,63 +156,53 @@ export class NoteEntityService implements OnModuleInit {
 	}
 
 	@bindThis
-	private isSpecifiedVisibleTo(packedNote: Packed<'Note'>, meId: MiUser['id'] | null): boolean {
-		if (meId == null) return false;
-
-		return packedNote.visibleUserIds?.includes(meId) ?? false;
-	}
-
-	@bindThis
-	private isSigninOrTimeHidden(packedNote: Packed<'Note'>, meId: MiUser['id'] | null): boolean {
-		if (packedNote.user.requireSigninToViewContents && meId == null) {
-			return true;
-		}
-
-		const hiddenBefore = packedNote.user.makeNotesHiddenBefore;
-		return shouldHideNoteByTime(hiddenBefore, packedNote.createdAt);
-	}
-
-	@bindThis
-	private async isFollowerVisibleTo(packedNote: Packed<'Note'>, meId: MiUser['id'] | null): Promise<boolean> {
-		if (meId == null) {
-			return false;
-		}
-
-		if (packedNote.replyUserId === meId) {
-			return true;
-		}
-
-		if (packedNote.mentions?.includes(meId)) {
-			return true;
-		}
-
-		const followings = await this.cacheService.userFollowingsCache.fetch(meId);
-		if (Object.hasOwn(followings, packedNote.userId)) {
-			return true;
-		}
-
-		const viewer = await this.usersRepository.findOneBy({ id: meId });
-		return packedNote.user.host != null && viewer?.host != null;
-	}
-
-	@bindThis
 	public async shouldHideNote(packedNote: Packed<'Note'>, meId: MiUser['id'] | null): Promise<boolean> {
+		const decision = this.getHideDecision(packedNote, meId);
+		if (decision != null || meId == null) return decision ?? true;
+
+		return !(await this.followingsRepository.existsBy({ followerId: meId, followeeId: packedNote.userId }));
+	}
+
+	@bindThis
+	public async shouldHideNotes(
+		packedNotes: Packed<'Note'>[],
+		meId: MiUser['id'] | null,
+		knownFollowings?: Readonly<Record<string, unknown>>,
+	): Promise<boolean[]> {
+		const followeeIds = new Set<MiUser['id']>();
+		const decisions = packedNotes.map(note => {
+			const decision = this.getHideDecision(note, meId);
+			if (decision != null) return decision;
+			if (knownFollowings != null) return !Object.hasOwn(knownFollowings, note.userId);
+			followeeIds.add(note.userId);
+			return undefined;
+		});
+
+		if (meId == null || followeeIds.size === 0) return decisions.map(decision => decision ?? true);
+
+		const followings = await this.followingsRepository.createQueryBuilder('following')
+			.select('following.followeeId', 'followeeId')
+			.where({ followerId: meId, followeeId: In([...followeeIds]) })
+			.getRawMany<{ followeeId: MiUser['id'] }>();
+		const followed = new Set(followings.map(following => following.followeeId));
+		return decisions.map((decision, i) => decision ?? !followed.has(packedNotes[i].userId));
+	}
+
+	// undefined means the decision requires a follow relationship from the viewer to the author.
+	private getHideDecision(packedNote: Packed<'Note'>, meId: MiUser['id'] | null): boolean | undefined {
 		if (meId === packedNote.userId) return false;
 
-		// TODO: isVisibleForMe を使うようにしても良さそう(型違うけど)
+		if (packedNote.user.requireSigninToViewContents && meId == null) return true;
+		if (shouldHideNoteByTime(packedNote.user.makeNotesHiddenBefore, packedNote.createdAt)) return true;
 
-		if (this.isSigninOrTimeHidden(packedNote, meId)) {
-			return true;
+		if (packedNote.visibility === 'specified') {
+			return meId == null || !packedNote.visibleUserIds!.includes(meId);
 		}
 
-		// visibility が specified かつ自分が指定されていなかったら非表示
-		if (packedNote.visibility === 'specified' && !this.isSpecifiedVisibleTo(packedNote, meId)) {
-			return true;
-		}
-
-		// visibility が followers かつ自分が投稿者のフォロワーでなかったら非表示
-		if (packedNote.visibility === 'followers' && !(await this.isFollowerVisibleTo(packedNote, meId))) {
-			return true;
+		if (packedNote.visibility === 'followers') {
+			if (meId == null) return true;
+			if (packedNote.reply?.userId === meId || packedNote.mentions?.includes(meId)) return false;
+			return undefined;
 		}
 
 		return false;
@@ -511,7 +512,6 @@ export class NoteEntityService implements OnModuleInit {
 			fileIds: note.fileIds,
 			files: packedFiles != null ? this.packAttachedFiles(note.fileIds, packedFiles, me) : this.driveFileEntityService.packManyByIds(note.fileIds, me),
 			replyId: note.replyId,
-			replyUserId: note.reply?.userId ?? note.replyUserId,
 			renoteId: note.renoteId,
 			channelId: note.channelId ?? undefined,
 			channel: channel ? {
@@ -523,29 +523,32 @@ export class NoteEntityService implements OnModuleInit {
 				userId: channel.userId,
 			} : undefined,
 			mentions: note.mentions.length > 0 ? note.mentions : undefined,
+			hasPoll: note.hasPoll || undefined,
 			uri: note.uri ?? undefined,
 			url: note.url ?? undefined,
 
 			...(opts.detail ? {
 				clippedCount: note.clippedCount,
 
-				reply: note.replyId ? this.pack(note.reply ?? note.replyId, me, {
+				// そもそもJOINしていない場合はundefined、JOINしたけど存在していなかった場合はnullで区別される
+				reply: (note.replyId && note.reply === null) ? null : note.replyId ? nullIfEntityNotFound(this.pack(note.reply ?? note.replyId, me, {
 					detail: false,
 					skipHide: opts.skipHide,
 					skipLanguageCheck: true,
 					viewerDimension: null,
 					withReactionAndUserPairCache: opts.withReactionAndUserPairCache,
 					_hint_: options?._hint_,
-				}) : undefined,
+				})) : undefined,
 
-				renote: note.renoteId ? this.pack(note.renote ?? note.renoteId, me, {
+				// そもそもJOINしていない場合はundefined、JOINしたけど存在していなかった場合はnullで区別される
+				renote: (note.renoteId && note.renote === null) ? null : note.renoteId ? nullIfEntityNotFound(this.pack(note.renote ?? note.renoteId, me, {
 					detail: true,
 					skipHide: opts.skipHide,
 					skipLanguageCheck: true,
 					viewerDimension: null,
 					withReactionAndUserPairCache: opts.withReactionAndUserPairCache,
 					_hint_: options?._hint_,
-				}) : undefined,
+				})) : undefined,
 
 				poll: note.hasPoll ? this.populatePoll(note, meId) : undefined,
 
@@ -568,7 +571,7 @@ export class NoteEntityService implements OnModuleInit {
 
 		this.treatVisibility(packed);
 
-		if (!opts.skipHide && await this.shouldHideNote(packed, meId)) {
+		if (!opts.skipHide && (await this.shouldHideNote(packed, meId))) {
 			this.hideNote(packed);
 		}
 
@@ -657,8 +660,9 @@ export class NoteEntityService implements OnModuleInit {
 		const packedUsers = await this.userEntityService.packMany(users, me)
 			.then(users => new Map(users.map(u => [u.id, u])));
 
-		return (await Promise.allSettled(notes.map(n => this.pack(n, me, {
+		const packed = (await Promise.allSettled(notes.map(n => this.pack(n, me, {
 			...options,
+			skipHide: true,
 			_hint_: {
 				bufferedReactions,
 				myReactions: myReactionsMap,
@@ -668,6 +672,22 @@ export class NoteEntityService implements OnModuleInit {
 		}))))
 			.filter(result => result.status === 'fulfilled')
 			.map(result => (result as PromiseFulfilledResult<Packed<'Note'>>).value);
+
+		if (!options?.skipHide) {
+			// Include replies and renotes loaded during packing, after visibility conversion.
+			const packedNotes = [...packed];
+			for (const note of packedNotes) {
+				if (note.reply) packedNotes.push(note.reply);
+				if (note.renote) packedNotes.push(note.renote);
+			}
+
+			const shouldHide = await this.shouldHideNotes(packedNotes, meId);
+			for (const [i, note] of packedNotes.entries()) {
+				if (shouldHide[i]) this.hideNote(note);
+			}
+		}
+
+		return packed;
 	}
 
 	@bindThis
@@ -698,7 +718,49 @@ export class NoteEntityService implements OnModuleInit {
 	private findNoteOrFail(id: string): Promise<MiNote> {
 		return this.notesRepository.findOneOrFail({
 			where: { id },
-			relations: ['user'],
+			relations: {
+				user: true,
+				renote: true,
+				reply: true,
+			},
 		});
+	}
+
+	@bindThis
+	public async fetchDiffs(noteIds: MiNote['id'][]) {
+		if (noteIds.length === 0) return [];
+
+		const notes = await this.notesRepository.find({
+			where: {
+				id: In(noteIds),
+			},
+			select: {
+				id: true,
+				userHost: true,
+				reactions: true,
+				reactionAndUserPairCache: true,
+			},
+		});
+
+		const bufferedReactionsMap = this.meta.enableReactionsBuffering ? await this.reactionsBufferingService.getMany(noteIds) : null;
+
+		const packings = notes.map(note => {
+			const bufferedReactions = bufferedReactionsMap?.get(note.id);
+			//const reactionAndUserPairCache = note.reactionAndUserPairCache.concat(bufferedReactions.pairs.map(x => x.join('/')));
+
+			const reactions = this.reactionService.convertLegacyReactions(this.reactionsBufferingService.mergeReactions(note.reactions, bufferedReactions?.deltas ?? {}));
+
+			const reactionEmojiNames = Object.keys(reactions)
+				.filter(x => x.startsWith(':') && x.includes('@') && !x.includes('@.')) // リモートカスタム絵文字のみ
+				.map(x => this.reactionService.decodeReaction(x).reaction.replaceAll(':', ''));
+
+			return this.customEmojiService.populateEmojis(reactionEmojiNames, note.userHost).then(reactionEmojis => ({
+				id: note.id,
+				reactions,
+				reactionEmojis,
+			}));
+		});
+
+		return await Promise.all(packings);
 	}
 }

@@ -7,7 +7,7 @@ import process from 'node:process';
 import { Global, Inject, Module } from '@nestjs/common';
 import * as Redis from 'ioredis';
 import { DataSource } from 'typeorm';
-import { MeiliSearch } from 'meilisearch';
+import { Meilisearch } from 'meilisearch';
 import { Client as OpenSearch } from '@opensearch-project/opensearch';
 import { MiMeta } from '@/models/Meta.js';
 import { DI } from './di-symbols.js';
@@ -15,6 +15,7 @@ import { Config, loadConfig } from './config.js';
 import { createPostgresDataSource } from './postgres.js';
 import { RepositoryModule } from './models/RepositoryModule.js';
 import { allSettled } from './misc/promise-tracker.js';
+import { createRedisClient } from './misc/redis-client.js';
 import { GlobalEvents } from './core/GlobalEventService.js';
 import type { Provider, OnApplicationShutdown } from '@nestjs/common';
 
@@ -26,8 +27,13 @@ const $config: Provider = {
 const $db: Provider = {
 	provide: DI.db,
 	useFactory: async (config) => {
-		const db = createPostgresDataSource(config);
-		return await db.initialize();
+		try {
+			const db = createPostgresDataSource(config);
+			return await db.initialize();
+		} catch (e) {
+			console.log(e);
+			throw e;
+		}
 	},
 	inject: [DI.config],
 };
@@ -37,10 +43,10 @@ const $meilisearch: Provider = {
 	useFactory: (config: Config) => {
 		if (config.fulltextSearch?.provider === 'meilisearch') {
 			if (!config.meilisearch) {
-				throw new Error('MeiliSearch is enabled but no configuration is provided');
+				throw new Error('Meilisearch is enabled but no configuration is provided');
 			}
 
-			return new MeiliSearch({
+			return new Meilisearch({
 				host: `${config.meilisearch.ssl ? 'https' : 'http'}://${config.meilisearch.host}:${config.meilisearch.port}`,
 				apiKey: config.meilisearch.apiKey,
 			});
@@ -78,7 +84,7 @@ const $opensearch: Provider = {
 const $redis: Provider = {
 	provide: DI.redis,
 	useFactory: (config: Config) => {
-		const redis = new Redis.Redis({
+		const redis = createRedisClient({
 			...config.redis,
 			reconnectOnError: (err: Error) => {
 				if ( err.message.includes('READONLY')
@@ -116,7 +122,7 @@ const $redis: Provider = {
 const $redisForPub: Provider = {
 	provide: DI.redisForPub,
 	useFactory: (config: Config) => {
-		const redis = new Redis.Redis({
+		const redis = createRedisClient({
 			...config.redisForPubsub,
 			reconnectOnError: (err: Error) => {
 				if ( err.message.includes('READONLY')
@@ -134,7 +140,7 @@ const $redisForPub: Provider = {
 const $redisForSub: Provider = {
 	provide: DI.redisForSub,
 	useFactory: (config: Config) => {
-		const redis = new Redis.Redis({
+		const redis = createRedisClient({
 			...config.redisForPubsub,
 			reconnectOnError: (err: Error) => {
 				if ( err.message.includes('READONLY')
@@ -153,7 +159,7 @@ const $redisForSub: Provider = {
 const $redisForTimelines: Provider = {
 	provide: DI.redisForTimelines,
 	useFactory: (config: Config) => {
-		const redis = new Redis.Redis({
+		const redis = createRedisClient({
 			...config.redisForTimelines,
 			reconnectOnError: (err: Error) => {
 				if ( err.message.includes('READONLY')
@@ -191,7 +197,7 @@ const $redisForTimelines: Provider = {
 const $redisForReactions: Provider = {
 	provide: DI.redisForReactions,
 	useFactory: (config: Config) => {
-		const redis = new Redis.Redis({
+		const redis = createRedisClient({
 			...config.redisForReactions,
 			reconnectOnError: (err: Error) => {
 				if ( err.message.includes('READONLY')
@@ -313,8 +319,9 @@ export class GlobalModule implements OnApplicationShutdown {
 		]);
 	}
 
-	async onApplicationShutdown(signal: string): Promise<void> {
+	async onApplicationShutdown(signal?: string): Promise<void> {
 		await this.dispose();
+		if (signal == null) return;
 		process.emitWarning('Misskey is shutting down', {
 			code: 'MISSKEY_SHUTDOWN',
 			detail: `Application received ${signal} signal`,
